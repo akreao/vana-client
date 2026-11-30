@@ -116,6 +116,8 @@ pub(super) struct ModState {
     pub char_file: Option<String>,
     /// Keys it holds down for the game (input.send), let go when it unloads.
     pub keys_down: Vec<winit::keyboard::KeyCode>,
+    /// The sticks it takes from the game (input.take_sticks: movement, camera), until it unloads.
+    pub sticks_taken: [bool; 2],
     pub handlers: Vec<Handler>,
     pub commands: Vec<(String, RegistryKey)>,
     pub timers: Vec<Timer>,
@@ -152,6 +154,8 @@ pub(super) struct ModState {
     pub inject_out: Vec<Vec<u8>>,
     /// The permissions the user granted this mod.
     pub granted: Vec<String>,
+    /// Folders outside the mod's that the player picked or allowed (fs.pick_folder, fs.open_folder), canonical.
+    pub outside: Vec<std::path::PathBuf>,
     /// The running coroutine began with the player's input (a typed command, a window event): `actions` suffices.
     pub input: bool,
     /// Key and mouse filters (docs/lua-mods.md 4.5), and key binds.

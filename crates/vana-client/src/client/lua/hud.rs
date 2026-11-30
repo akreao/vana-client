@@ -1,4 +1,4 @@
-//! The mods' HUD layer (docs/lua-mods.md 4.10): retained text, rectangles, bars and icons placed in window pixels
+//! The mods' HUD layer (docs/lua-mods.md 4.10): retained text, rectangles, triangles, bars and icons placed in window pixels
 //! (negative from the right or bottom edge), drawn under the windows in the active UI's fonts. Hidden with the UI.
 
 use super::super::game_ui::HudFace;
@@ -75,6 +75,11 @@ pub(in crate::client) enum Kind {
         edge: Option<[u8; 4]>,
         edge_w: f32,
         tail: Option<Tail>,
+    },
+    /// A filled triangle: its three corners in window pixels from the element's `x` and `y`.
+    Tri {
+        pts: [[f32; 2]; 3],
+        colour: [u8; 4],
     },
 }
 
@@ -268,12 +273,16 @@ pub(in crate::client) struct Elem {
     pub kind: Kind,
     /// The tooltip shown while the pointer rests on it: (title, text).
     pub tip: Option<(String, String)>,
+    /// Beside the tooltip's title (the modern UI's).
+    pub tip_icon: Option<super::window::Icon>,
     /// A modern panel its place counts from (ui.native.panels names them), and which corner: bit 0 right, bit 1
     /// bottom.
     pub anchor: Option<String>,
     pub corner: u8,
     /// The HUD window it belongs to (its opacity: hud.opacity); "hud" by default.
     pub window: String,
+    /// Drawn over every window (a drag's ghost), taking no pointer: what is under it gets the clicks and drops.
+    pub top: bool,
 }
 
 pub(super) fn colour(v: Value) -> mlua::Result<Option<[u8; 4]>> {
@@ -303,6 +312,9 @@ fn apply(e: &mut Elem, t: &Table) -> mlua::Result<()> {
     }
     if let Some(v) = t.get::<Option<i32>>("layer")? {
         e.layer = v;
+    }
+    if let Some(v) = t.get::<Option<bool>>("top")? {
+        e.top = v;
     }
     // A panel's name, or false for the window.
     if t.contains_key("anchor")? {
@@ -343,6 +355,15 @@ fn apply(e: &mut Elem, t: &Table) -> mlua::Result<()> {
                 tt.get::<Option<String>>("title")?.unwrap_or_default(),
                 tt.get::<Option<String>>("text")?.unwrap_or_default(),
             )),
+            _ => None,
+        };
+        e.tip_icon = match t.get::<Value>("tip")? {
+            Value::Table(tt) => match tt.get::<Option<Table>>("icon")? {
+                Some(i) => {
+                    Some(super::window::Icon::of(i.get::<Option<String>>("kind")?.as_deref(), i.get::<u16>("id")?))
+                }
+                None => None,
+            },
             _ => None,
         };
     }
@@ -541,6 +562,16 @@ fn apply(e: &mut Elem, t: &Table) -> mlua::Result<()> {
                 *size = v.max(1.0);
             }
         }
+        Kind::Tri { pts, colour: c } => {
+            for (i, k) in ["x1", "y1", "x2", "y2", "x3", "y3"].into_iter().enumerate() {
+                if let Some(v) = t.get::<Option<f32>>(k)? {
+                    pts[i / 2][i % 2] = v;
+                }
+            }
+            if let Some(v) = colour(t.get("colour")?)? {
+                *c = v;
+            }
+        }
     }
     Ok(())
 }
@@ -554,9 +585,11 @@ fn put(lua: &Lua, id: String, kind: Kind, spec: Table) -> mlua::Result<()> {
         layer: 0,
         kind,
         tip: None,
+        tip_icon: None,
         anchor: None,
         corner: 0,
         window: "hud".into(),
+        top: false,
     };
     apply(&mut e, &spec)?;
     let st = super::api::state(lua);
@@ -665,6 +698,21 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
         "rect",
         lua.create_function(|lua, (id, spec): (String, Table)| {
             put(lua, id, Kind::Rect { w: 100.0, h: 20.0, colour: [0, 0, 0, 160], line: None, round: 0.0 }, spec)
+        })?,
+    )?;
+    t.set(
+        "tri",
+        lua.create_function(|lua, (id, spec): (String, Table)| {
+            let n = |k: &str| spec.get::<f32>(k).unwrap_or(0.0);
+            put(
+                lua,
+                id,
+                Kind::Tri {
+                    pts: [[n("x1"), n("y1")], [n("x2"), n("y2")], [n("x3"), n("y3")]],
+                    colour: [255, 255, 255, 255],
+                },
+                spec,
+            )
         })?,
     )?;
     t.set(
@@ -899,10 +947,13 @@ pub(in crate::client) fn place(
 /// Whether the game UI draws an element in the modern UI: only text in the game's font (the modern UI's painter has
 /// it not); the rest is the modern layer's (modern/hudmods.rs), drawn as its panels are.
 fn game_drawn(e: &Elem) -> bool {
-    matches!(e.kind, Kind::Text { font: Some(HudFace::Game), .. })
+    // Over the windows: the modern layer's, in its font.
+    !e.top && matches!(e.kind, Kind::Text { font: Some(HudFace::Game), .. })
 }
 
-pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World) {
+/// The HUD under the windows; `top`: the elements over them (the classic UI draws those after its windows), which
+/// take no pointer.
+pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World, top: bool) {
     let host = &w.lua;
     let info = host.info.clone();
     let (k, win) = {
@@ -915,7 +966,7 @@ pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World) {
     let mut rects = Vec::new();
     // Panels are the modern UI's: in the classic UI anchored elements wait.
     let panels = if w.modern { info.borrow().native_rects.clone() } else { Default::default() };
-    for (mod_id, e) in elements(host).into_iter().filter(|(_, e)| !w.modern || game_drawn(e)) {
+    for (mod_id, e) in elements(host).into_iter().filter(|(_, e)| e.top == top && (!w.modern || game_drawn(e))) {
         let Some((px, py)) = place(&e, &panels, win) else { continue };
         // Its HUD window's opacity, over everything it draws.
         let o = host.window_opacity(&w.window_opacity, &format!("hud:{mod_id}:{}", e.window));
@@ -1038,6 +1089,13 @@ pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World) {
                 }
                 [x, y, bw * k.0, bh * k.1]
             }
+            Kind::Tri { pts, colour } => {
+                let p = pts.map(|pt| [(px + pt[0]) * k.0, (py + pt[1]) * k.1]);
+                let col = rgba(*colour);
+                gu.quad([p[0], p[1], p[2], p[2]], [col, col, col, col]);
+                let b = tri_bounds(px, py, pts);
+                [b[0] * k.0, b[1] * k.1, b[2] * k.0, b[3] * k.1]
+            }
             // Nothing until the actor has been drawn into one (none while it is not posed).
             Kind::Portrait { entity, w: iw, h: ih, tint, .. } => {
                 let (pw, ph) = (iw * k.0, ih * k.1);
@@ -1050,10 +1108,13 @@ pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World) {
         rects.push((mod_id, e.id.clone(), [r[0] / k.0, r[1] / k.1, r[2] / k.0, r[3] / k.1]));
     }
     gu.opacity(None);
+    if top {
+        return;
+    }
     info.borrow_mut().hud_rects = rects;
     // The classic UI's tooltip (the modern UI's is the kit's, modern/mod.rs), once the pointer rests a moment.
     if !w.modern
-        && let Some((title, text, secs)) = tip(host)
+        && let Some((title, text, _, secs)) = tip(host)
         && secs >= 0.35
     {
         let (cx, cy) = host.input.borrow().cursor;
@@ -1081,6 +1142,17 @@ fn draw_tip(gu: &mut super::super::game_ui::GameUi, title: &str, text: &str, at:
 
 fn inside(r: &[f32; 4], x: f32, y: f32) -> bool {
     x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
+/// The smallest axis-aligned box round a triangle in window pixels (from `px`, `py` and relative `pts`).
+pub(super) fn tri_bounds(px: f32, py: f32, pts: &[[f32; 2]; 3]) -> [f32; 4] {
+    let xs = pts.map(|p| px + p[0]);
+    let ys = pts.map(|p| py + p[1]);
+    let (min_x, max_x) =
+        (xs.iter().copied().reduce(f32::min).unwrap_or(px), xs.iter().copied().reduce(f32::max).unwrap_or(px));
+    let (min_y, max_y) =
+        (ys.iter().copied().reduce(f32::min).unwrap_or(py), ys.iter().copied().reduce(f32::max).unwrap_or(py));
+    [min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)]
 }
 
 /// The topmost element with a handler (or, with `tips`, a tooltip) under a window pixel: (mod, element).
@@ -1143,10 +1215,12 @@ pub(super) fn hover(host: &mut super::Host) {
 }
 
 /// The tooltip of the element under the pointer, and how long it has been there.
-pub(super) fn tip(host: &super::Host) -> Option<(String, String, f32)> {
+pub(super) fn tip(host: &super::Host) -> Option<(String, String, Option<super::window::Icon>, f32)> {
     let s = host.input.borrow();
     let (m, id, since) = s.hud_hover.as_ref()?;
     let vm = host.vms.iter().find(|v| v.manifest.id == *m && v.suspended.is_none())?;
-    let (title, text) = vm.st.borrow().hud.iter().find(|e| e.id == *id && e.visible)?.tip.clone()?;
-    Some((title, text, since.elapsed().as_secs_f32()))
+    let st = vm.st.borrow();
+    let e = st.hud.iter().find(|e| e.id == *id && e.visible)?;
+    let (title, text) = e.tip.clone()?;
+    Some((title, text, e.tip_icon, since.elapsed().as_secs_f32()))
 }

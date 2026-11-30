@@ -83,6 +83,47 @@ pub struct Row {
     pub cell_colours: Vec<Option<[u8; 4]>>,
     /// The help shown while the cursor or the pointer is on the row (a spell's description).
     pub tip: String,
+    /// The item a cell names, by its column: its description shows while the pointer is on the cell.
+    pub cell_items: Vec<Option<ItemRef>>,
+    /// Tags after a cell's text, by its column ("Rare", "Ex"): the item window's marks.
+    pub cell_tags: Vec<Vec<String>>,
+    /// The tooltip by the pointer while it rests on the row (modern UI): a title with its icon, then the text.
+    pub hover: Option<RowTip>,
+}
+
+/// A list row's tooltip: its title, the icon beside the title, the lines under it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowTip {
+    pub title: String,
+    pub text: String,
+    pub icon: Option<Icon>,
+}
+
+/// A tag's classic sprite: the item window's windowps mark (293 Aug, 294 Rare, 295 Ex, 296 Temp, 842 Alt).
+pub fn mark_sprite(tag: &str) -> Option<usize> {
+    Some(match tag.to_ascii_lowercase().as_str() {
+        "aug" => 293,
+        "rare" => 294,
+        "ex" => 295,
+        "temp" | "tmp" => 296,
+        "alt" => 842,
+        _ => return None,
+    })
+}
+
+/// An item a list cell names: its id, and the (container, index) it is held at, for its augments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemRef {
+    pub id: u16,
+    pub at: Option<(u8, u8)>,
+}
+
+impl ItemRef {
+    /// Its extdata, while that slot still holds it.
+    pub fn ext(&self, w: &super::World) -> Option<[u8; 24]> {
+        let at = self.at?;
+        (w.inv.slots.get(&at).map(|s| s.0) == Some(self.id)).then(|| w.inv.ext.get(&at).copied()).flatten()
+    }
 }
 
 impl Row {
@@ -251,6 +292,8 @@ pub enum Elem {
         max: usize,
         filter: bool,
         key: bool,
+        /// Rows shown: 1 an input line, more a text area (`textarea`: Enter breaks the line).
+        lines: usize,
     },
     /// One of `items`, turned with Left / Right. `drop` (`type = "dropdown"`): Enter or a click opens the items in a
     /// list under it (Up / Down, Enter or a click picks, Escape or a click elsewhere closes).
@@ -288,6 +331,9 @@ pub enum Elem {
         w: f32,
         h: f32,
         cmds: Vec<Cmd>,
+        /// `float = "right"`: at the window's right edge, taking no height; the elements after it narrow to stand
+        /// beside it until they pass its bottom.
+        float: bool,
     },
     /// The zone's map around us in the minimap panel's window (the client's map, our marker, Wide Scan's marks; the
     /// zoom is the client option minimap_span): the mod's dots; the wheel over it sends `wheel`.
@@ -369,6 +415,8 @@ pub enum Cmd {
         r: [f32; 4],
         title: String,
         text: String,
+        /// Beside the title (the modern UI's tooltip).
+        icon: Option<Icon>,
     },
     /// Tinted by `tint` (its alpha fades it).
     Icon {
@@ -485,6 +533,8 @@ pub struct Window {
     pub press: Option<(usize, f32, f32)>,
     /// The canvas the pointer was last over (classic UI), for its 'leave'.
     pub hovered: Option<usize>,
+    /// The item of the list cell under the pointer (classic UI): the item window describes it.
+    pub pointed: Option<ItemRef>,
     /// An edge window (drawn as the Timers and the training regime are): its header line, whether it can be made
     /// wider, and the built-in panel it stands in for (its place, fold, hiding).
     pub edge: bool,
@@ -500,6 +550,8 @@ pub struct Window {
     pub panel: Option<String>,
     /// The classic page's width its lists need, measured as it is drawn.
     pub fit_w: std::cell::Cell<f32>,
+    /// The classic page's height from its place to the screen's bottom (infinite until placed).
+    pub room: std::cell::Cell<f32>,
     /// What each part last scrolled into view (`moved`): the cursor's element, a list's row, an open dropdown's. Shared
     /// with the window's clones, which the modern UI draws.
     follows: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, usize>>>,
@@ -570,7 +622,8 @@ pub enum Event {
         y: f32,
     },
     /// A drag on a canvas: 0 start, 1 a move, 2 the release; where, and the move since the last report; where on
-    /// screen in window pixels and the mod's other window whose canvas is under the pointer (modern UI).
+    /// screen in window pixels and the mod's other window whose canvas is under the pointer (modern UI); whether a
+    /// window or panel is under the pointer, over the HUD there.
     Drag {
         id: String,
         phase: u8,
@@ -580,6 +633,7 @@ pub enum Event {
         dy: f32,
         screen: Option<(f32, f32)>,
         over: Option<String>,
+        covered: Option<bool>,
     },
     /// One of the mod's HUD elements (`from`) dragged and let go over a canvas, at (x, y) in it.
     Drop {
@@ -596,9 +650,24 @@ pub enum Event {
         from: String,
     },
     Close,
+    /// A right-click on the window that none of its elements took (a canvas sends its own click): where, in window
+    /// pixels from its top left.
+    Context {
+        x: f32,
+        y: f32,
+    },
 }
 
 impl Event {
+    /// Marks the canvas drags among `ev` with whether a window or panel is under the pointer.
+    pub fn set_covered(ev: &mut [Event], on: bool) {
+        for e in ev {
+            if let Event::Drag { covered, .. } = e {
+                *covered = Some(on);
+            }
+        }
+    }
+
     pub fn json(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
@@ -623,7 +692,7 @@ impl Event {
                 let kind = if *x < 0.0 { "leave" } else { "hover" };
                 json!({"kind": kind, "id": id, "x": x.round() as i64, "y": y.round() as i64})
             }
-            Event::Drag { id, phase, x, y, dx, dy, screen, over } => {
+            Event::Drag { id, phase, x, y, dx, dy, screen, over, covered } => {
                 let mut e = json!({"kind": (["drag_start", "drag", "drag_end"][*phase as usize % 3]), "id": id, "x": x.round() as i64, "y": y.round() as i64, "dx": dx.round() as i64, "dy": dy.round() as i64});
                 if let Some((sx, sy)) = screen {
                     e["sx"] = (sx.round() as i64).into();
@@ -631,6 +700,9 @@ impl Event {
                 }
                 if let Some(w) = over {
                     e["window"] = w.clone().into();
+                }
+                if let Some(c) = covered {
+                    e["covered"] = (*c).into();
                 }
                 e
             }
@@ -642,6 +714,7 @@ impl Event {
                 json!({"kind": kind, "id": id, "x": x.round() as i64, "y": y.round() as i64, "from": from})
             }
             Event::Close => json!({"kind": "close"}),
+            Event::Context { x, y } => json!({"kind": "context", "x": x.round() as i64, "y": y.round() as i64}),
         }
     }
 }
@@ -681,9 +754,17 @@ pub fn columns(cols: &[Col], w: f32) -> Vec<(f32, f32, bool)> {
 }
 
 /// A list's columns widened so every cell fits, and the width its rows need. `measure`: a text's width; `icon`: the
-/// room an icon takes in the first column; `pad`: the room each cell keeps beside its text. A list with no columns
+/// room an icon takes in the first column; `pad`: the room each cell keeps beside its text; `tags`: the room a
+/// cell's tags take after its text. A list with no columns
 /// holds free text (chat lines, URLs): it keeps the mod's width and needs none.
-pub fn fit_columns(cols: &[Col], rows: &[Row], icon: f32, pad: f32, measure: impl Fn(&str) -> f32) -> (Vec<Col>, f32) {
+pub fn fit_columns(
+    cols: &[Col],
+    rows: &[Row],
+    icon: f32,
+    pad: f32,
+    measure: impl Fn(&str) -> f32,
+    tags: impl Fn(&[String]) -> f32,
+) -> (Vec<Col>, f32) {
     let ic = |r: &Row| if r.icon.is_some() { icon } else { 0.0 };
     if cols.is_empty() {
         return (Vec::new(), 0.0);
@@ -693,7 +774,10 @@ pub fn fit_columns(cols: &[Col], rows: &[Row], icon: f32, pad: f32, measure: imp
     for (c, col) in out.iter_mut().enumerate() {
         let widest = rows
             .iter()
-            .filter_map(|r| r.cells.get(c).map(|t| measure(t) + pad + if c == 0 { ic(r) } else { 0.0 }))
+            .filter_map(|r| {
+                let tw = r.cell_tags.get(c).filter(|t| !t.is_empty()).map_or(0.0, |t| tags(t));
+                r.cells.get(c).map(|t| measure(t) + tw + pad + if c == 0 { ic(r) } else { 0.0 })
+            })
             .fold(measure(&col.title) + pad, f32::max);
         if col.width > 0.0 {
             col.width = col.width.max(widest);
@@ -736,8 +820,34 @@ pub fn fit_within(cols: &[Col], fit: &[Col], w: f32) -> Vec<Col> {
 
 /// A classic list's columns fitted to its cells and kept inside its text width `lw`.
 fn classic_columns(gu: &GameUi, cols: &[Col], rows: &[Row], lw: f32) -> Vec<Col> {
-    let (fit, _) = fit_columns(cols, rows, 18.0, CLASSIC_PAD, |t| gu.text_width(t));
+    let (fit, _) = fit_columns(cols, rows, 18.0, CLASSIC_PAD, |t| gu.text_width(t), |t| classic_tags_w(gu, t));
     fit_within(cols, &fit, lw)
+}
+
+/// A cell's tags on the classic page: a gap, then each mark's 16 px sprite, or its name in brackets.
+fn classic_tags_w(gu: &GameUi, tags: &[String]) -> f32 {
+    4.0 + tags
+        .iter()
+        .map(|t| if mark_sprite(t).is_some() { 16.0 } else { gu.text_width(&format!("[{t}]")) + 4.0 })
+        .sum::<f32>()
+}
+
+/// A cell's tags drawn from x on the classic page.
+fn classic_tags(gu: &mut GameUi, tags: &[String], mut x: f32, y: f32) {
+    x += 4.0;
+    for t in tags {
+        match mark_sprite(t) {
+            Some(k) => {
+                gu.sprite("menu    windowps", k, x, y, N);
+                x += 16.0;
+            }
+            None => {
+                let s = format!("[{t}]");
+                gu.text_fit(&s, x, y, gu.text_width(&s) + 4.0, DIM);
+                x += gu.text_width(&s) + 4.0;
+            }
+        }
+    }
 }
 
 pub fn has_header(cols: &[Col]) -> bool {
@@ -833,8 +943,10 @@ impl Window {
             fit: false,
             dock: None,
             hovered: None,
+            pointed: None,
             panel: None,
             fit_w: std::cell::Cell::new(0.0),
+            room: std::cell::Cell::new(f32::INFINITY),
             follows: Default::default(),
             back: None,
             drop_top: std::cell::Cell::new(0),
@@ -922,11 +1034,12 @@ impl Window {
             self.col = self.marked_col();
             (self.edit, self.undo) = (false, None);
         }
+        let shown = self.shown_at(self.at);
         match self.elems.get_mut(self.at) {
             Some(Elem::Buttons { items, .. }) => self.col = self.col.min(items.len().saturating_sub(1)),
-            Some(Elem::List { rows, at, top, height, .. }) => {
+            Some(Elem::List { rows, at, top, .. }) => {
                 *at = (*at).min(rows.len().saturating_sub(1));
-                *top = (*top).min(*at).max((*at + 1).saturating_sub(*height));
+                *top = (*top).min(*at).max((*at + 1).saturating_sub(shown));
             }
             Some(Elem::Input { text, .. }) => self.caret = self.caret.min(text.chars().count()),
             _ => {}
@@ -1191,11 +1304,12 @@ impl Window {
             K::ArrowUp | K::ArrowDown => {
                 let down = key == K::ArrowDown;
                 // A list moves its cursor until its end.
-                if let Some(Elem::List { rows, at, top, height, .. }) = self.elems.get_mut(self.at) {
+                let shown = self.shown_at(self.at);
+                if let Some(Elem::List { rows, at, top, .. }) = self.elems.get_mut(self.at) {
                     let inside = if down { *at + 1 < rows.len() } else { *at > 0 };
                     if inside {
                         *at = if down { *at + 1 } else { *at - 1 };
-                        *top = (*top).min(*at).max((*at + 1).saturating_sub(*height));
+                        *top = (*top).min(*at).max((*at + 1).saturating_sub(shown));
                         se.push(Se::Cursor);
                         return (ev, se);
                     }
@@ -1206,9 +1320,10 @@ impl Window {
                     let n = stops.len();
                     self.at = stops[if down { (p + 1) % n } else { (p + n - 1) % n }];
                     self.col = self.marked_col();
-                    if let Some(Elem::List { rows, at, top, height, .. }) = self.elems.get_mut(self.at) {
+                    let shown = self.shown_at(self.at);
+                    if let Some(Elem::List { rows, at, top, .. }) = self.elems.get_mut(self.at) {
                         *at = if down { 0 } else { rows.len().saturating_sub(1) };
-                        *top = (*top).min(*at).max((*at + 1).saturating_sub(*height));
+                        *top = (*top).min(*at).max((*at + 1).saturating_sub(shown));
                     }
                     se.push(Se::Cursor);
                 }
@@ -1283,22 +1398,31 @@ impl Window {
         if !self.typing() || self.listening() {
             return (ev, se);
         }
-        let Some(Elem::Input { id, text, max, .. }) = self.elems.get_mut(self.at) else { return (ev, se) };
+        let Some(Elem::Input { id, text, max, lines, .. }) = self.elems.get_mut(self.at) else { return (ev, se) };
+        // A text area: Enter breaks the line, Up / Down move between lines, Home / End go to the line's ends;
+        // Ctrl+Enter or Tab ends it as Enter ends a line.
+        let area = *lines > 1;
         let before = text.clone();
         let mut chars: Vec<char> = text.chars().collect();
         let mut caret = self.caret.min(chars.len());
         let mut end = None;
+        let put = |chars: &mut Vec<char>, caret: &mut usize, c: char| {
+            if chars.len() < *max {
+                chars.insert(*caret, c);
+                *caret += 1;
+            }
+        };
         for e in events {
             match e {
                 egui::Event::Text(t) | egui::Event::Paste(t) => {
-                    for c in t.chars().filter(|c| !c.is_control()) {
-                        if chars.len() < *max {
-                            chars.insert(caret, c);
-                            caret += 1;
+                    let pasted = matches!(e, egui::Event::Paste(_));
+                    for c in t.replace("\r\n", "\n").chars() {
+                        if area && pasted && c == '\n' || !c.is_control() {
+                            put(&mut chars, &mut caret, c);
                         }
                     }
                 }
-                egui::Event::Key { key, pressed: true, .. } => match key {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
                     K::Backspace if caret > 0 => {
                         caret -= 1;
                         chars.remove(caret);
@@ -1308,8 +1432,16 @@ impl Window {
                     }
                     K::ArrowLeft => caret = caret.saturating_sub(1),
                     K::ArrowRight => caret = (caret + 1).min(chars.len()),
+                    K::ArrowUp | K::ArrowDown if area => caret = line_move(&chars, caret, *key == K::ArrowDown),
+                    K::Home if area => caret = line_start(&chars, caret),
+                    K::End if area => caret = line_end(&chars, caret),
                     K::Home => caret = 0,
                     K::End => caret = chars.len(),
+                    K::Enter if area && !modifiers.ctrl && !modifiers.command => put(&mut chars, &mut caret, '\n'),
+                    K::Tab if area => {
+                        end = Some(true);
+                        break;
+                    }
                     K::Enter => {
                         end = Some(true);
                         break;
@@ -1488,6 +1620,11 @@ impl Window {
         (ev, Vec::new())
     }
 
+    /// A right-click on the window off its elements: the window's 'context' event.
+    pub fn context(&mut self, x: f32, y: f32) -> (Vec<Event>, Vec<Se>) {
+        (vec![Event::Context { x, y }], Vec::new())
+    }
+
     /// The pointer gone off the canvas it was over (classic UI): its 'leave'.
     pub fn hover_off(&mut self) -> Vec<Event> {
         self.hovered.take().map_or_else(Vec::new, |i| self.canvas_hover(i, -1.0, -1.0).0)
@@ -1520,7 +1657,10 @@ impl Window {
             return (Vec::new(), Vec::new());
         }
         self.drag = (phase != 2).then_some((i, x, y));
-        (vec![Event::Drag { id, phase, x, y, dx: x - lx, dy: y - ly, screen: None, over: None }], Vec::new())
+        (
+            vec![Event::Drag { id, phase, x, y, dx: x - lx, dy: y - ly, screen: None, over: None, covered: None }],
+            Vec::new(),
+        )
     }
 
     /// The classic page's width its lists need to show every cell whole (at most CLASSIC_FIT_MAX).
@@ -1528,10 +1668,12 @@ impl Window {
         let need = self
             .elems
             .iter()
-            .map(|e| match e {
+            .enumerate()
+            .map(|(i, e)| match e {
                 Elem::List { rows, columns, height, .. } => {
-                    let (_, need) = fit_columns(columns, rows, 18.0, CLASSIC_PAD, |t| gu.text_width(t));
-                    need + 64.0 + if rows.len() > *height { 12.0 } else { 0.0 }
+                    let (_, need) =
+                        fit_columns(columns, rows, 18.0, CLASSIC_PAD, |t| gu.text_width(t), |t| classic_tags_w(gu, t));
+                    need + 64.0 + if rows.len() > self.shown(i, *height) { 12.0 } else { 0.0 }
                 }
                 _ => 0.0,
             })
@@ -1558,10 +1700,12 @@ impl Window {
             }
         }
         let mut ey = y + TOP;
+        let (widths, xs) = self.classic_widths(w);
         for (i, e) in self.elems.iter().enumerate() {
             if hidden[i] {
                 continue;
             }
+            let w = widths[i];
             match e {
                 Elem::Buttons { items, .. } => {
                     let bw = button_w(gu, items);
@@ -1573,6 +1717,7 @@ impl Window {
                     out.push((i, 0, [x + SLIDER_X, ey + 14.0, (w - SLIDER_X - 48.0).max(96.0), 16.0]))
                 }
                 Elem::List { rows, columns, top, height, .. } => {
+                    let height = &self.shown(i, *height);
                     let mut ry = ey;
                     if has_header(columns) {
                         let lw = self.classic_list_w(rows.len(), *height);
@@ -1599,7 +1744,9 @@ impl Window {
                     out.push((i, 1, [x + 32.0 + bw - 24.0, ey + 14.0, 24.0, 16.0]));
                     out.push((i, 2, [x + 56.0, ey + 14.0, bw - 48.0, 16.0]));
                 }
-                Elem::Input { .. } => out.push((i, 0, [x + 32.0, ey + 14.0, w - 64.0, 16.0])),
+                Elem::Input { lines, .. } => {
+                    out.push((i, 0, [x + 32.0, ey + 14.0, w - 64.0, 16.0 + LINE * (*lines - 1) as f32]))
+                }
                 Elem::Colour { alpha, .. } => {
                     out.push((i, 0, [x + 32.0, ey + 14.0, 64.0, 16.0]));
                     if self.edit && self.at == i {
@@ -1618,7 +1765,7 @@ impl Window {
                     }
                 }
                 Elem::Section { .. } => out.push((i, 0, [x + 20.0, ey, w - 40.0, LINE])),
-                Elem::Canvas { w: cw, h: ch, .. } => out.push((i, 0, [x + 20.0, ey, *cw, *ch])),
+                Elem::Canvas { w: cw, h: ch, .. } => out.push((i, 0, [x + xs[i], ey, *cw, *ch])),
                 _ => {}
             }
             ey += self.elem_h(i);
@@ -1678,7 +1825,12 @@ impl Window {
             {
                 self.drop_close(d);
             }
-            return (false, self.hover_off(), Vec::new());
+            let mut ev = self.hover_off();
+            // A right-click on the window off its controls: its context.
+            if right {
+                ev.extend(self.context(p.0 - x, p.1 - y).0);
+            }
+            return (false, ev, Vec::new());
         };
         let mut se = Vec::new();
         #[derive(PartialEq)]
@@ -1736,6 +1888,17 @@ impl Window {
         {
             *at = k;
         }
+        if list
+            && k < 1000
+            && let Some(Elem::List { rows, columns, height, .. }) = self.elems.get(i)
+        {
+            let lw = self.classic_list_w(rows.len(), self.shown(i, *height));
+            let cols = self::columns(&classic_columns(gu, columns, rows, lw), lw);
+            let dx = p.0 - r[0];
+            let c =
+                if cols.is_empty() { Some(0) } else { cols.iter().position(|&(cx, cw, _)| dx >= cx && dx < cx + cw) };
+            self.pointed = c.and_then(|c| rows.get(k)?.cell_items.get(c).copied().flatten());
+        }
         if !clicked {
             return (true, ev, se);
         }
@@ -1760,8 +1923,38 @@ impl Window {
         (true, ev, se)
     }
 
-    /// Element `i`'s height on the classic page (0 hidden).
+    /// Element `i`'s height on the classic page (0 hidden), a list at the rows it shows.
     fn elem_h(&self, i: usize) -> f32 {
+        match &self.elems[i] {
+            Elem::List { height, columns, .. } if !self.hidden().get(i).copied().unwrap_or(false) => {
+                LINE * (self.shown(i, *height) + usize::from(has_header(columns))) as f32 + 6.0
+            }
+            _ => self.full_h(i),
+        }
+    }
+
+    /// The rows list `i` shows on the classic page: its height, less what the page would run past its room (the first
+    /// list gives them up; at least 3).
+    fn shown(&self, i: usize, height: usize) -> usize {
+        let room = self.room.get();
+        if !room.is_finite() || self.elems.iter().position(|e| matches!(e, Elem::List { .. })) != Some(i) {
+            return height;
+        }
+        let full = TOP + (0..self.elems.len()).map(|j| self.full_h(j)).sum::<f32>() + 12.0;
+        let cut = ((full - room) / LINE).ceil().max(0.0) as usize;
+        height.saturating_sub(cut).max(height.min(3))
+    }
+
+    /// `shown` for element `i` when it is a list (0 otherwise).
+    fn shown_at(&self, i: usize) -> usize {
+        match self.elems.get(i) {
+            Some(Elem::List { height, .. }) => self.shown(i, *height),
+            _ => 0,
+        }
+    }
+
+    /// Element `i`'s height on the classic page with every list at its full height (0 hidden).
+    fn full_h(&self, i: usize) -> f32 {
         if self.hidden().get(i).copied().unwrap_or(false) {
             return 0.0;
         }
@@ -1770,6 +1963,7 @@ impl Window {
             Elem::Timers { .. } | Elem::Map { .. } | Elem::Targets { .. } | Elem::Chip { .. } => 0.0,
             Elem::Lines { lines, .. } => lines.iter().map(classic_line_h).sum::<f32>() + 4.0,
             Elem::Text { .. } => LINE,
+            Elem::Input { lines, .. } if *lines > 1 => PITCH + LINE * (*lines - 1) as f32,
             Elem::Buttons { .. } | Elem::Slider { .. } | Elem::Input { .. } | Elem::Choice { .. } => PITCH,
             Elem::List { height, columns, .. } => LINE * (*height + usize::from(has_header(columns))) as f32 + 6.0,
             Elem::Gauge { .. } => LINE + 2.0,
@@ -1779,6 +1973,7 @@ impl Window {
                 PITCH + if self.edit && self.at == i { CHAN_H * if *alpha { 4.0 } else { 3.0 } + 4.0 } else { 0.0 }
             }
             Elem::Section { .. } => LINE + 4.0,
+            Elem::Canvas { float: true, .. } => 0.0,
             Elem::Canvas { h, .. } => h + 6.0,
         }
     }
@@ -1786,7 +1981,41 @@ impl Window {
     pub fn classic_size(&self) -> (f32, f32) {
         let w = if self.width > 0.0 { self.width } else { CLASSIC_W };
         let w = w.max(self.fit_w.get());
-        (w, TOP + (0..self.elems.len()).map(|i| self.elem_h(i)).sum::<f32>() + 12.0)
+        // A floated canvas taller than what stands beside it reaches past the elements' height.
+        let hidden = self.hidden();
+        let (mut y, mut bottom) = (0.0f32, 0.0f32);
+        for (i, e) in self.elems.iter().enumerate() {
+            if let Elem::Canvas { float: true, h, .. } = e
+                && !hidden[i]
+            {
+                bottom = bottom.max(y + h + 6.0);
+            }
+            y += self.elem_h(i);
+        }
+        (w, TOP + y.max(bottom) + 12.0)
+    }
+
+    /// Each element's width on the classic page of width `w`: narrower beside a floated canvas (until past its
+    /// bottom); and each floated canvas's x from the page's left.
+    fn classic_widths(&self, w: f32) -> (Vec<f32>, Vec<f32>) {
+        let hidden = self.hidden();
+        let (mut y, mut float) = (0.0f32, None::<(f32, f32)>);
+        let (mut widths, mut xs) = (Vec::new(), Vec::new());
+        for (i, e) in self.elems.iter().enumerate() {
+            match e {
+                Elem::Canvas { float: true, w: cw, h, .. } if !hidden[i] => {
+                    float = Some((y + h + 6.0, cw + 12.0));
+                    widths.push(w);
+                    xs.push(w - 20.0 - cw);
+                }
+                _ => {
+                    widths.push(float.filter(|f| y < f.0).map_or(w, |f| w - f.1));
+                    xs.push(20.0);
+                }
+            }
+            y += self.elem_h(i);
+        }
+        (widths, xs)
     }
 
     /// The open dropdown and its list's rect on the classic page at (x, y): the rows under its field, as the login
@@ -1866,11 +2095,14 @@ impl Window {
                 gu.sprite_scaled("menu    windowps", 384, sx, sy, f, 1.0, if lit { 0xa0a0_a0a0 } else { N });
             }
         };
+        let (widths, xs) = self.classic_widths(w);
         for (i, e) in self.elems.iter().enumerate() {
             if hidden[i] {
                 continue;
             }
             let here = self.focus && i == self.at;
+            // Narrower beside a floated canvas.
+            let w = widths[i];
             match e {
                 Elem::Timers { .. } | Elem::Map { .. } | Elem::Targets { .. } | Elem::Chip { .. } => {}
                 Elem::Lines { lines, .. } => {
@@ -1916,6 +2148,7 @@ impl Window {
                     }
                 }
                 Elem::List { rows, columns, at, top, height, .. } => {
+                    let height = &self.shown(i, *height);
                     let lw = self.classic_list_w(rows.len(), *height);
                     let fit = classic_columns(gu, columns, rows, lw);
                     let columns = &fit;
@@ -1948,11 +2181,20 @@ impl Window {
                                 let Some(cell) = row.cells.get(c) else { continue };
                                 let (cx, cw) = if c == 0 { (cx + ix, cw - ix) } else { (cx, cw) };
                                 let ink = row.cell_colours.get(c).copied().flatten().map_or(ink, tint);
+                                let tags = row.cell_tags.get(c).filter(|t| !t.is_empty());
+                                let tw = tags.map_or(0.0, |t| classic_tags_w(gu, t));
                                 if right {
-                                    let tx = (x + 32.0 + cx + cw - gu.text_width(cell) - 4.0).max(x + 32.0 + cx);
-                                    gu.text_fit(cell, tx, ry, x + 32.0 + cx + cw - tx + 16.0, ink);
+                                    let tx = (x + 32.0 + cx + cw - tw - gu.text_width(cell) - 4.0).max(x + 32.0 + cx);
+                                    gu.text_fit(cell, tx, ry, x + 32.0 + cx + cw - tw - tx + 16.0, ink);
+                                    if let Some(t) = tags {
+                                        classic_tags(gu, t, tx + gu.text_width(cell), ry);
+                                    }
                                 } else {
-                                    gu.text_fit(cell, x + 32.0 + cx, ry, cw - 4.0, ink);
+                                    gu.text_fit(cell, x + 32.0 + cx, ry, cw - 4.0 - tw, ink);
+                                    if let Some(t) = tags {
+                                        let end = x + 32.0 + cx + gu.text_width(cell).min(cw - 4.0 - tw);
+                                        classic_tags(gu, t, end, ry);
+                                    }
                                 }
                             }
                         }
@@ -2009,6 +2251,34 @@ impl Window {
                     };
                     gu.text_fit(&shown, bx + 5.0, by + 1.0, bw - 10.0, N);
                     if here {
+                        hand = Some((bx, by));
+                    }
+                }
+                Elem::Input { label, text, lines, .. } if *lines > 1 => {
+                    bullet(gu, ey);
+                    gu.label(label, x + 32.0, ey, N, false);
+                    let (bx, by, bw) = (x + 32.0, ey + 14.0, w - 64.0);
+                    super::super::settings::button(gu, [bx, by, bw, 16.0 + LINE * (*lines - 1) as f32], N);
+                    let chars: Vec<char> = text.chars().collect();
+                    let editing = here && self.edit;
+                    let k = self.caret.min(chars.len());
+                    let (rows, at) = area_rows(&chars, editing.then_some(k), *lines);
+                    for (r, row) in rows.iter().enumerate() {
+                        gu.text_fit(row, bx + 5.0, by + 1.0 + LINE * r as f32, bw - 10.0, N);
+                    }
+                    let blink = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        / 500)
+                        .is_multiple_of(2);
+                    if let Some((r, col)) = at
+                        && blink
+                    {
+                        let left: String = rows[r].chars().take(col).collect();
+                        gu.text("|", bx + 4.0 + gu.label_width(&left), by + 1.0 + LINE * r as f32, 0, [0x80; 4]);
+                    }
+                    if here && !editing {
                         hand = Some((bx, by));
                     }
                 }
@@ -2107,7 +2377,7 @@ impl Window {
                     }
                 }
                 Elem::Canvas { w: cw, h: ch, cmds, .. } => {
-                    draw_canvas(gu, world, cmds, x + 20.0, ey, *cw, *ch);
+                    draw_canvas(gu, world, cmds, x + xs[i], ey, *cw, *ch);
                 }
                 Elem::Section { label, open, .. } => {
                     let mark = if *open { "-" } else { "+" };
@@ -2282,6 +2552,51 @@ fn pack_icon(gu: &mut GameUi, id: &str, x: f32, y: f32, s: f32, mul: [f32; 4]) -
     true
 }
 
+/// A text area's rows in view (`shown` of them, scrolled to keep the caret's line in), and the caret's (row, column)
+/// among them while it is edited.
+pub fn area_rows(chars: &[char], caret: Option<usize>, shown: usize) -> (Vec<String>, Option<(usize, usize)>) {
+    let text: String = chars.iter().collect();
+    let all: Vec<&str> = text.split('\n').collect();
+    let at = caret.map(|k| {
+        let line = chars[..k.min(chars.len())].iter().filter(|&&c| c == '\n').count();
+        (line, k - line_start(chars, k))
+    });
+    let top = at.map_or(0, |(line, _)| (line + 1).saturating_sub(shown));
+    let rows = all.iter().skip(top).take(shown).map(|s| s.to_string()).collect();
+    (rows, at.map(|(line, col)| (line - top, col)))
+}
+
+/// The start of the text area line that holds `caret` (the char after its line break).
+pub fn line_start(chars: &[char], caret: usize) -> usize {
+    chars[..caret.min(chars.len())].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1)
+}
+
+/// The end of the text area line that holds `caret` (its line break, or the text's end).
+pub fn line_end(chars: &[char], caret: usize) -> usize {
+    let from = caret.min(chars.len());
+    chars[from..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| from + i)
+}
+
+/// The caret one line up or down, at the same column where that line is long enough (else its end).
+fn line_move(chars: &[char], caret: usize, down: bool) -> usize {
+    let start = line_start(chars, caret);
+    let col = caret - start;
+    if down {
+        let end = line_end(chars, caret);
+        if end >= chars.len() {
+            return caret;
+        }
+        let next = end + 1;
+        (next + col).min(line_end(chars, next))
+    } else {
+        if start == 0 {
+            return caret;
+        }
+        let prev = line_start(chars, start - 1);
+        (prev + col).min(start - 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2443,6 +2758,7 @@ mod tests {
             max: 4,
             filter: false,
             key: false,
+            lines: 1,
         };
         let mut w = Window::new("w");
         w.elems = vec![input("a"), input("b"), input("c")];
@@ -2455,6 +2771,86 @@ mod tests {
         assert_eq!(w.stops(), vec![0, 1, 2]);
     }
 
+    /// A canvas floated right takes no height: the elements after it narrow beside it until past its bottom, and a
+    /// float taller than they are still sets the page's height.
+    #[test]
+    fn classic_float_right() {
+        let input = |id: &str| Elem::Input {
+            id: id.into(),
+            label: String::new(),
+            text: String::new(),
+            max: 8,
+            filter: false,
+            key: false,
+            lines: 1,
+        };
+        let mut w = Window::new("w");
+        w.width = 400.0;
+        w.elems = vec![
+            Elem::Canvas { id: "icon".into(), w: 52.0, h: 52.0, cmds: Vec::new(), float: true },
+            input("a"),
+            input("b"),
+            input("c"),
+        ];
+        w.meta = vec![Meta::default(); 4];
+        let (widths, xs) = w.classic_widths(400.0);
+        assert_eq!(xs[0], 400.0 - 20.0 - 52.0);
+        // a at 0 and b at 34 stand beside it (bottom 58); c at 68 is full width.
+        assert_eq!(widths[1..], [400.0 - 64.0, 400.0 - 64.0, 400.0]);
+        assert_eq!(w.classic_size().1, TOP + 3.0 * PITCH + 12.0);
+        w.elems.truncate(2);
+        w.meta.truncate(2);
+        assert_eq!(w.classic_size().1, TOP + 58.0 + 12.0, "a short page reaches the float's bottom");
+    }
+
+    /// A text area: Enter breaks the line, Up / Down keep the column, Home / End stay on the line, a paste keeps its
+    /// line breaks; Tab ends it, kept, and Escape puts back what it held.
+    #[test]
+    fn textarea_lines() {
+        use egui::{Event as E, Key as K, Modifiers};
+        let key = |k| E::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut w = Window::new("w");
+        w.elems = vec![Elem::Input {
+            id: "a".into(),
+            label: String::new(),
+            text: String::new(),
+            max: 64,
+            filter: false,
+            key: false,
+            lines: 4,
+        }];
+        w.meta = vec![Meta::default()];
+        (w.open, w.focus) = (true, true);
+        w.settle();
+        w.key(K::Enter);
+        assert!(w.typing());
+        w.text(&[E::Text("/ma".into()), key(K::Enter), E::Text("/wait 2".into()), key(K::Enter), E::Text("/p".into())]);
+        let text = |w: &Window| match &w.elems[0] {
+            Elem::Input { text, .. } => text.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(text(&w), "/ma\n/wait 2\n/p");
+        assert!(w.typing(), "Enter ended the text area");
+        // Up from "/p|" (column 2) to column 2 of "/wait 2", Home to its start, a letter there.
+        w.text(&[key(K::ArrowUp), E::Text("X".into())]);
+        assert_eq!(text(&w), "/ma\n/wXait 2\n/p");
+        w.text(&[key(K::Home), E::Text("Y".into()), key(K::End), key(K::ArrowDown), E::Text("Z".into())]);
+        assert_eq!(text(&w), "/ma\nY/wXait 2\n/pZ");
+        w.text(&[E::Paste("\n/echo a\r\n/echo b".into())]);
+        assert_eq!(text(&w), "/ma\nY/wXait 2\n/pZ\n/echo a\n/echo b");
+        let (ev, _) = w.text(&[key(K::Tab)]);
+        assert!(!w.typing());
+        assert!(ev.iter().any(|e| matches!(e, Event::Text { done: true, .. })), "Tab did not end it");
+        // Escape undoes the edit.
+        w.key(K::Enter);
+        w.text(&[key(K::Enter), E::Text("junk".into()), key(K::Escape)]);
+        assert_eq!(text(&w), "/ma\nY/wXait 2\n/pZ\n/echo a\n/echo b");
+        // The rows in view follow the caret's line.
+        let chars: Vec<char> = "a\nb\nc\nd\ne".chars().collect();
+        assert_eq!(area_rows(&chars, Some(chars.len()), 2), (vec!["d".to_string(), "e".to_string()], Some((1, 1))));
+        assert_eq!(area_rows(&chars, None, 2).0, vec!["a".to_string(), "b".to_string()]);
+    }
+
     #[test]
     fn hidden_filter_takes_no_typing() {
         let input = |id: &str, filter| Elem::Input {
@@ -2464,6 +2860,7 @@ mod tests {
             max: 9,
             filter,
             key: false,
+            lines: 1,
         };
         let mut w = Window::new("w");
         w.elems = vec![
@@ -2496,6 +2893,7 @@ mod tests {
             max: 4,
             filter: false,
             key: false,
+            lines: 1,
         };
         let mut w = Window::new("w");
         w.elems = vec![
@@ -2531,6 +2929,7 @@ mod tests {
                 max: 4,
                 filter: false,
                 key: false,
+                lines: 1,
             },
             Elem::Section { id: "sec".into(), label: "More".into(), open: false },
             Elem::Choice { id: "c".into(), label: "C".into(), items: vec!["x".into(), "y".into()], at: 0, drop: false },
@@ -2562,6 +2961,7 @@ mod tests {
             max: 4,
             filter: false,
             key: false,
+            lines: 1,
         });
         v.meta.push(Meta { page: Some(0), ..Default::default() });
         (v.at, v.elems[0]) = (0, Elem::Tabs { id: "t".into(), items: vec!["One".into(), "Two".into()], at: 0 });
@@ -2603,6 +3003,7 @@ mod tests {
             max: 9,
             filter,
             key: false,
+            lines: 1,
         };
         let mut w = Window::new("w");
         w.elems = vec![
@@ -2660,6 +3061,7 @@ mod tests {
             max: 64,
             filter: false,
             key: true,
+            lines: 1,
         }];
         (w.open, w.focus) = (true, true);
         w.settle();
@@ -2695,6 +3097,33 @@ mod tests {
         assert!(!w.listening());
         assert_eq!(super::super::input::combo_label("ctrl+shift+numpad+"), "Ctrl+Shift+Num +");
         assert_eq!(super::super::input::combo_label("alt+f1"), "Alt+F1");
+    }
+
+    /// A classic page taller than its room shows fewer list rows (scrolling to the cursor), so its last controls stay
+    /// on screen; with room to spare the list keeps its height.
+    #[test]
+    fn classic_list_fits_room() {
+        let mut w = Window::new("w");
+        let rows: Vec<Row> = (0..16).map(|k| Row { cells: vec![k.to_string()], ..Default::default() }).collect();
+        w.elems = vec![
+            Elem::List { id: "l".into(), rows, columns: Vec::new(), at: 0, top: 0, height: 16 },
+            Elem::Separator,
+            Elem::Separator,
+        ];
+        w.meta = vec![Meta::default(); 3];
+        (w.open, w.focus) = (true, true);
+        w.settle();
+        let (_, full) = w.classic_size();
+        w.room.set(full - 3.5 * LINE);
+        assert_eq!(w.shown(0, 16), 12);
+        assert!(w.classic_size().1 <= w.room.get(), "{} past {}", w.classic_size().1, w.room.get());
+        for _ in 0..15 {
+            w.key(K::ArrowDown);
+        }
+        let Elem::List { at, top, .. } = &w.elems[0] else { unreachable!() };
+        assert_eq!((*at, *top), (15, 4), "the cursor's row is out of view");
+        w.room.set(full + 100.0);
+        assert_eq!(w.shown(0, 16), 16);
     }
 
     /// The help under the cursor is a list row's tip (a spell's description) as the cursor moves down the list; a
@@ -2747,12 +3176,12 @@ mod tests {
         };
         let rows = [row("Thundaga III", "", true), row("Thunder", "1:05:00", false)];
         let measure = |t: &str| 10.0 * t.chars().count() as f32;
-        let (fit, need) = fit_columns(&cols, &rows, 24.0, 8.0, measure);
+        let (fit, need) = fit_columns(&cols, &rows, 24.0, 8.0, measure, |_| 0.0);
         assert_eq!(fit[1].width, 78.0, "7 chars + pad over 46");
         assert_eq!(fit[2].width, 28.0, "2 chars + pad over 20");
         assert_eq!(need, 24.0 + 120.0 + 8.0 + 78.0 + 28.0);
         // Free text (no columns) keeps the mod's width.
-        assert_eq!(fit_columns(&[], &rows, 24.0, 8.0, measure).1, 0.0);
+        assert_eq!(fit_columns(&[], &rows, 24.0, 8.0, measure, |_| 0.0).1, 0.0);
     }
 
     /// Widened columns stay inside the list: the widening gives way first, then the mod's widths shrink alike.

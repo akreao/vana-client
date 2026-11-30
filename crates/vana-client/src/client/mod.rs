@@ -16,6 +16,7 @@ mod friends;
 mod gm;
 mod gmtell;
 pub mod ground;
+mod login_catalogue;
 mod modern;
 mod moncustom;
 mod monstrosity;
@@ -46,6 +47,7 @@ mod bump;
 mod camera;
 mod carrier;
 mod catalogue;
+pub mod catalogue_cfg;
 mod cfgapply;
 mod clock;
 mod configui;
@@ -140,6 +142,7 @@ mod maze;
 mod merits;
 mod minimap;
 mod missions;
+mod modupdates;
 mod moogle;
 mod mousecur;
 mod party;
@@ -817,7 +820,8 @@ impl Entity {
     const HIDE: u8 = 2;
     const SLEEP: u8 = 4;
 
-    /// Hidden or asleep by the server (+0x120 & 0x44000): not targetable, off the radar, marked for unloading.
+    /// Hidden or asleep by the server (+0x120 & 0x44000; an event's end writes the hide bit for the actors it
+    /// reserved, event::left_hidden): not targetable, off the radar, marked for unloading.
     fn server_hidden(&self) -> bool {
         self.flags & (Self::HIDE | Self::SLEEP) != 0
     }
@@ -980,6 +984,8 @@ pub struct LoginView {
     pub buttons: Vec<([f32; 4], &'static str, bool)>,
     /// Two-factor (the focus after Exit), left of the box; none for PlayOnline.
     pub twofa: Option<([f32; 4], &'static str, bool)>,
+    /// Server catalogue repo (n + 7); none for PlayOnline.
+    pub catalogue: Option<([f32; 4], &'static str)>,
     /// Update (the focus after Two-factor), at the box's row's right end; only while something is out of date.
     pub update: Option<([f32; 4], &'static str)>,
     pub focus: usize,
@@ -1004,6 +1010,7 @@ enum LoginChoice {
     Create,
     Exit,
     TwoFa,
+    Catalogue,
     Update,
     Picked(usize),
     Forget(usize, usize),
@@ -1078,8 +1085,9 @@ fn login_window(
     let twofa = n + 4;
     let upd = n + 5;
     let trust_at = n + 6;
+    let cat = n + 7;
     let trusting = trust.is_some();
-    if (*focus == upd && !update) || (*focus == trust_at && !trusting) {
+    if (*focus == upd && !update) || (*focus == trust_at && !trusting) || (*focus == cat && playonline) {
         *focus = check;
     }
     let was = *focus;
@@ -1088,6 +1096,7 @@ fn login_window(
         .chain(trusting.then_some(trust_at))
         .chain(n..first + 3)
         .chain((!playonline).then_some(twofa))
+        .chain((!playonline).then_some(cat))
         .chain(update.then_some(upd))
         .collect();
     let (sw, sh) = (size[0] as f32, size[1] as f32);
@@ -1137,12 +1146,16 @@ fn login_window(
     let enabled = [filled, filled && !playonline, true];
     // Two-factor (also needing them) under the labels, on the box's row.
     const TF: &str = "Account";
+    const CAT: &str = "Catalogue";
     let tf_rect = (!playonline)
         .then(|| [wx + 16.0 * f, row(check) + 1.0 * f, ((lu.label_width(TF) + 14.0).max(88.0) * f).round(), 16.0 * f]);
-    // Update at the row's other end, under the fields' right edge.
+    // Catalogue on the right of the Remember-password row (Update sits further right when shown).
+    let cat_w = (!playonline).then(|| ((lu.label_width(CAT) + 14.0).max(88.0) * f).round());
+    let cat_rect = cat_w.map(|w| [wx + ww - 16.0 * f - w, row(check) + 1.0 * f, w, 16.0 * f]);
     let upd_rect = update.then(|| {
         let w = (upd_w * f).round();
-        [wx + ww - 16.0 * f - w, row(check) + 1.0 * f, w, 16.0 * f]
+        let x = cat_rect.map_or(wx + ww - 16.0 * f - w, |c| c[0] - 8.0 * f - w);
+        [x, row(check) + 1.0 * f, w, 16.0 * f]
     });
     // A combo field: its arrow at the right end, its list under it.
     let arrow_rect = |i: usize| {
@@ -1202,7 +1215,7 @@ fn login_window(
             *focus = trust_at;
         }
     }
-    for (i, r) in [(twofa, tf_rect), (upd, upd_rect)] {
+    for (i, r) in [(twofa, tf_rect), (cat, cat_rect), (upd, upd_rect)] {
         if let Some(r) = r
             && input.pointer.is_some_and(|p| inside(&r, p))
         {
@@ -1242,6 +1255,11 @@ fn login_window(
             *focus = twofa;
             chosen = filled.then_some(LoginChoice::TwoFa);
             sounds.push(if filled { crate::audio::Ui::Select } else { crate::audio::Ui::Error });
+        }
+        if cat_rect.is_some_and(|r| inside(&r, p)) {
+            *focus = cat;
+            chosen = Some(LoginChoice::Catalogue);
+            sounds.push(crate::audio::Ui::Select);
         }
         if upd_rect.is_some_and(|r| inside(&r, p)) {
             *focus = upd;
@@ -1336,6 +1354,9 @@ fn login_window(
                 egui::Key::ArrowLeft if *focus == check && !playonline => *focus = twofa,
                 egui::Key::ArrowRight if *focus == twofa => *focus = check,
                 egui::Key::ArrowRight if *focus == check && update => *focus = upd,
+                egui::Key::ArrowRight if *focus == check && !update && !playonline => *focus = cat,
+                egui::Key::ArrowRight if *focus == upd => *focus = cat,
+                egui::Key::ArrowLeft if *focus == cat => *focus = if update { upd } else { check },
                 egui::Key::ArrowLeft if *focus == upd => *focus = check,
                 egui::Key::ArrowLeft if (first + 1..=first + 2).contains(&*focus) => *focus -= 1,
                 egui::Key::ArrowRight if (first..first + 2).contains(&*focus) => *focus += 1,
@@ -1356,8 +1377,16 @@ fn login_window(
                     chosen = Some(LoginChoice::Update);
                     sounds.push(crate::audio::Ui::Select);
                 }
-                egui::Key::Enter => {
-                    let k = focus.saturating_sub(first);
+                egui::Key::Enter if *focus == cat => {
+                    chosen = Some(LoginChoice::Catalogue);
+                    sounds.push(crate::audio::Ui::Select);
+                }
+                egui::Key::Enter if *focus < first => {
+                    chosen = enabled[0].then_some(LoginChoice::LogIn);
+                    sounds.push(if enabled[0] { crate::audio::Ui::Select } else { crate::audio::Ui::Error });
+                }
+                egui::Key::Enter if *focus >= first && *focus < first + 3 => {
+                    let k = *focus - first;
                     chosen = enabled[k].then_some(CHOICES[k]);
                     sounds.push(if enabled[k] { crate::audio::Ui::Select } else { crate::audio::Ui::Error });
                 }
@@ -1396,7 +1425,17 @@ fn login_window(
     } else if *focus == trust_at {
         "With two-factor sign-in: log in once with the code, then this computer needs none until the server stops \
          trusting it."
-    } else if *focus >= first && !(if *focus == twofa { filled } else { enabled[*focus - first] }) {
+    } else if *focus == cat {
+        "Set the GitHub repository for this server's mod and DAT catalogue."
+    } else if *focus >= first
+        && !(if *focus == twofa {
+            filled
+        } else if *focus < first + 3 {
+            enabled[*focus - first]
+        } else {
+            true
+        })
+    {
         if playonline {
             "Enter the PlayOnline ID and password and the Square Enix ID and password first."
         } else {
@@ -1444,6 +1483,7 @@ fn login_window(
             trust: trust.as_deref().map(|t| (trust_rect, TRUST, *t)),
             buttons: (0..3).map(|k| (arects[k], ACTIONS[k], enabled[k])).collect(),
             twofa: tf_rect.map(|r| (r, TF, filled)),
+            catalogue: cat_rect.map(|r| (r, CAT)),
             update: upd_rect.map(|r| (r, UPD)),
             focus: *focus,
             busy,
@@ -1488,6 +1528,7 @@ fn login_window(
         .enumerate()
         .map(|(k, ((r, a), e))| (first + k, *r, a, e))
         .chain(tf_rect.map(|r| (twofa, r, TF, filled)))
+        .chain(cat_rect.map(|r| (cat, r, CAT, true)))
         .chain(upd_rect.map(|r| (upd, r, UPD, true)));
     for (i, r, name, on_ok) in all {
         let on = *focus == i && !busy;
@@ -3802,7 +3843,9 @@ fn world_hud(
         }
         world.sounds.extend(s.sounds.drain(..).map(|x| x as u32));
     }
-    // Mouse on the Lua mods' windows (the modern UI's panels take egui's).
+    // Mouse on the Lua mods' windows (the modern UI's panels take egui's). The cell under the pointer is forgotten
+    // first, so a pointer gone from the window (or the client) leaves no item showing.
+    lua::clear_pointed(world);
     if !world.modern
         && let Some(p) = input.pointer
         && lua::pointer_classic(
@@ -4467,6 +4510,8 @@ fn world_hud(
         regime::draw(gu, &mut world.regime, sw);
     }
     skillchain::draw(gu, &mut world.skillchain, sw);
+    // The mods' HUD and edge windows stand with the Timers' dock, under the HUD and every window (World::over_mod_hud).
+    let mod_hud = if world.modern { Vec::new() } else { lua::draw_classic(gu, world, true) };
     let slots = gu.hud(sw, sh, &st);
 
     // Target cursor (FUN_10149900): anc_l at the target's point, 6 frames of 4 ticks, tint 0xe0808080;
@@ -5016,15 +5061,18 @@ fn world_hud(
     if let Some(s) = world.settings.as_ref().filter(|_| !world.modern) {
         blockers.push(s.draw(gu, sw, sh));
     }
-    // The Lua mods' windows (the modern UI draws them as panels).
+    // The Lua mods' other windows (the modern UI draws them as panels): their managers, popups and modal ones.
     if !world.modern {
-        blockers.extend(lua::draw_classic(gu, world));
+        blockers.extend(lua::draw_classic(gu, world, false));
         blockers.extend(voicechat::draw_classic(gu, world, sw, sh));
+        lua::draw_hud_top(gu, world);
     }
-    // The map covers the screen (mapframe takes the mouse), as does cnqframe.
-    if world.map.is_some() || world.cnq.is_some() {
+    // The map covers the screen (mapframe takes the mouse), as does cnqframe. Both draw under the mods' HUD layer,
+    // so this one keeps the mouse off the world only (not off that layer).
+    let map_at = (world.map.is_some() || world.cnq.is_some()).then(|| {
         blockers.push([0.0, 0.0, sw, sh]);
-    }
+        blockers.len() - 1
+    });
     // The choice menu (FUN_100b0960).
     if let Some(c) = event::choice(world).filter(|_| !world.modern) {
         let options: Vec<String> = c.options.iter().map(|o| o.1.clone()).collect();
@@ -5514,6 +5562,15 @@ fn world_hud(
         (Some(false), _) => world.confirm = None,
         _ => {}
     }
+    // All drawn after the mods' HUD layer (not the minimap nor the map, under it), then the layer itself under Timers'
+    // clicks.
+    world.over_mod_hud = blockers
+        .iter()
+        .enumerate()
+        .filter(|(k, r)| world.minimap_rect != Some(**r) && map_at != Some(*k))
+        .map(|x| *x.1)
+        .collect();
+    blockers.extend(mod_hud);
     // The Timers window under every other window: its clicks only where none is over it.
     blockers.extend(timers::pointer(world, gu, input.pointer, input.clicked, &blockers));
     blockers.extend(regime::pointer(world, gu, input.pointer, input.clicked, &blockers));
@@ -6790,6 +6847,10 @@ fn draw_event_input(gu: &mut GameUi, kind: i32, text: &str, caret: usize, sw: f3
 /// The item the info window describes now: the open list's cursor item, else a shop's, the auction's ..., else the
 /// event's; (item, extdata, container, equipped, mode, flags).
 fn item_info_source(world: &World) -> Option<(u16, Option<[u8; 24]>, Option<u8>, bool, u8, u32)> {
+    // A mod list cell under the pointer comes first: the pointer on it is the newer ask than a list's cursor.
+    if let Some((id, ext)) = lua::info_source(world) {
+        return Some((id, ext, None, false, 0, 0));
+    }
     let post_item = post::info_source(world).or_else(|| synth::info_source(world));
     Some(match (items::info_source(world), event::option_item(world)) {
         (Some((id, ext, c, _, eq, mode)), _) => (id, ext, Some(c), eq, mode, 0),
@@ -8044,6 +8105,8 @@ struct World {
     camst: camera::State,
     last_status: u8,
     auto_lock: bool,
+    /// The closest auto-target (config closest_auto_target) and its state.
+    closest: target::Closest,
     /// Loaded models by source key, shared by every actor with that look, and keys being loaded.
     models: HashMap<String, Arc<Model>>,
     models_loading: HashSet<String>,
@@ -8283,6 +8346,7 @@ struct World {
     client_version: String,
     /// The search server from the lobby's reply (+0x40 IP, +0x44 port) and the queries running on it.
     search_addr: (std::net::Ipv4Addr, u16),
+    catalogue_keys: Vec<String>,
     searches: Vec<(std::sync::mpsc::Receiver<anyhow::Result<crate::net::search::Reply>>, search::Then)>,
     /// The augment no-mark weapons (GameUi's augment tables), for the item rules outside drawing.
     aug_no_mark: Option<Vec<u16>>,
@@ -8464,6 +8528,9 @@ struct World {
     info_page: std::cell::Cell<(usize, u16, usize)>,
     /// Windows as drawn this frame (name, frame, children), for the mouse (winhits.rs).
     win_hits: std::cell::RefCell<Vec<(String, [f32; 4], Vec<(u16, [f32; 4])>)>>,
+    /// The game's windows and the HUD drawn over the mods' HUD layer last frame (lua::hud_layer, drawn with the Timers'
+    /// dock): the mouse there is theirs, not those windows'.
+    over_mod_hud: Vec<[f32; 4]>,
     /// The left button this frame (pressed, held), for the windows' held buttons (winhits::ctr).
     ptr_button: (bool, bool),
     /// itemctrl / moneyctr's - / + held under the pointer, and when it repeats next (winhits::ctr).
@@ -8642,6 +8709,8 @@ struct World {
     /// name for its header.
     servmes: Option<servmes::Transfer>,
     servmes_armed: bool,
+    /// The login's look for mod updates (the red log line).
+    mod_updates: modupdates::Check,
     /// The Fishing Ranking's request, transfer and window (op 0xb3).
     ranking: ranking::State,
     world_name: String,
@@ -9141,8 +9210,10 @@ pub struct App {
     monitors: Vec<(String, String)>,
     gpus: Vec<String>,
     index: Option<Arc<DatIndex>>,
-    /// Installed-content mask (ROM2..): title music and lobycwin's tracks (FUN_1023ae80).
+    /// Installed-content mask (ROM2..) of the game files in use (Config::ffxi_dir): logos, the creator, the world.
     installed: u32,
+    /// The same of game_dir's files, which sound plays from: title music and lobycwin's tracks (FUN_1023ae80).
+    music_installed: u32,
     keys_table: Option<Arc<zone::Keys>>,
     knock_table: Option<[[f32; 3]; 8]>,
     search_words: Option<Arc<crate::dat::tables::SearchWords>>,
@@ -9241,6 +9312,7 @@ pub struct App {
     trust_for: (String, String),
     /// The two-factor window over the login form.
     twofa: Option<twofa::TwoFa>,
+    login_catalogue: Option<login_catalogue::LoginCatalogue>,
     /// The title's Config window (lobycwin) with its values, and our settings screen over the title.
     lobby_cfg: Option<configui::ConfigUi>,
     /// The title's pressed button (menu index), when, and whether the press was taken (loby2win +0x5e / +0x1c).
@@ -9540,6 +9612,7 @@ impl App {
             nation: NationShow::default(),
             index: None,
             installed,
+            music_installed: installed,
             keys_table: None,
             knock_table: None,
             search_words: None,
@@ -9602,6 +9675,7 @@ impl App {
             rename_refused: None,
             trust_for: Default::default(),
             twofa: None,
+            login_catalogue: None,
             lobby_cfg: None,
             title_press: None,
             lobby_values: Default::default(),
@@ -10065,7 +10139,8 @@ impl App {
             // FFXI_AUDIO_DEVICE overrides the config's device (test runs into a null sink).
             let device = std::env::var("FFXI_AUDIO_DEVICE").unwrap_or_else(|_| self.cfg.audio_device.clone());
             let (m, e) = self.volume_factors();
-            self.audio = crate::audio::Audio::open(self.cfg.ffxi_dir(), Some(&device), m, e);
+            // game_dir's sound files whatever the login (music_installed is their mask).
+            self.audio = crate::audio::Audio::open(self.cfg.main_ffxi_dir(), Some(&device), m, e);
             self.applied_volumes = Some(self.volume_sliders());
             if let Some(a) = self.audio.as_mut() {
                 a.max_se = self.cfg.tool("0029").clamp(1, 20);
@@ -10096,7 +10171,7 @@ impl App {
         if scene != self.music_scene {
             match scene {
                 MusicScene::Opening => a.play_music_now(opening::MUSIC),
-                MusicScene::Title => a.title_music(self.cfg.game.global.get(0xaf), self.installed),
+                MusicScene::Title => a.title_music(self.cfg.game.global.get(0xaf), self.music_installed),
                 // LAB_1022fedb: reaching the nation step plays 0x78 through the fade task; back on the dancer steps
                 // the race BGM returns when the performance wraps (FUN_10036a90).
                 MusicScene::Created => a.change_music(0x78, 0x7f, 0x7f, 0, 0, false),
@@ -10207,21 +10282,38 @@ impl App {
     }
 
     fn game_data(&mut self) -> Result<(Arc<DatIndex>, Arc<zone::Keys>)> {
+        // A login into a server with its own game folder (Config::login_game_dir), or out of one: those files from here
+        // on, everything read from them opened again as after a patch.
+        if self.index.as_ref().is_some_and(|i| i.root() != self.cfg.ffxi_dir()) {
+            log::info!("game files: {}", self.cfg.ffxi_dir().display());
+            self.index = None;
+            self.name_tables = None;
+        }
         if self.index.is_none() {
-            self.index = Some(Arc::new(DatIndex::open(&self.cfg.ffxi_dir())?));
-            let dll = std::fs::read(crate::dat::ffximain(&self.cfg.ffxi_dir()))?;
-            self.keys_table = Some(Arc::new(zone::Keys::from_ffximain(&dll)?));
+            // Everything read into locals first: a folder whose DLL cannot be read leaves the open files and the
+            // tables as they were (index none: the next call tries again).
+            let dir = self.cfg.ffxi_dir();
+            let index = Arc::new(DatIndex::open(&dir)?);
+            let dll_path = crate::dat::ffximain(&dir);
+            let dll = std::fs::read(&dll_path).map_err(|e| anyhow::anyhow!("reading {}: {e}", dll_path.display()))?;
+            let keys = Arc::new(zone::Keys::from_ffximain(&dll)?);
+            // The expansions these files hold (character select, the creator, the world).
+            self.installed = crate::dat::installed(&dir);
+            self.keys_table = Some(keys);
             self.knock_table = crate::dat::tables::knockback(&dll).ok();
             self.search_words =
                 crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
             let blu_desc = crate::dat::msg::current_slot_file(&dll, 1, 0x1a);
-            self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(self.index.as_ref().unwrap(), blu_desc)));
+            self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
             self.cnq_tables = crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
             self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
                 .map(|slot| crate::dat::msg::current_slot_file(&dll, 1, slot));
             self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
                 .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, 1, slot)).flatten());
             self.input.load(&dll);
+            // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
+            crate::dat::use_ffxi_dir(&dir);
+            self.index = Some(index);
         }
         Ok((self.index.clone().unwrap(), self.keys_table.clone().unwrap()))
     }
@@ -10249,6 +10341,8 @@ impl App {
             self.status = p.into();
             return;
         }
+        // PlayOnline's game files are game_dir's.
+        self.cfg.login_game_dir = None;
         let cfg = self.cfg.clone();
         if self.drive.login.is_none() {
             let _ = self.cfg.save();
@@ -10310,6 +10404,11 @@ impl App {
             } else {
                 "Passwords must be 1-32 plain ASCII characters (no accents or symbols outside ASCII).".into()
             };
+            return;
+        }
+        // The server's own game folder, if it has one: the lobby's FFXiMain and expansions, then the world's files.
+        if !create && let Err(e) = self.cfg.enter_server_game_dir() {
+            self.status = e;
             return;
         }
         let cfg = self.cfg.clone();
@@ -10637,6 +10736,10 @@ impl App {
             }
             Task::LoggedIn(Ok((lobby, chars)), _) | Task::Lobby(Ok((lobby, chars))) => {
                 self.status.clear();
+                // The login's game files from character select on: its expansions, models and text.
+                if let Err(e) = self.game_data() {
+                    log::warn!("game files: {e:#}");
+                }
                 // A login that worked: the password is remembered (sealed) or forgotten as the box says.
                 if let Phase::Login { password, pol_password, .. } = &self.phase
                     && !password.is_empty()
@@ -10701,6 +10804,11 @@ impl App {
             }
             Task::Selected(Ok(login)) => {
                 self.backdrop = None;
+                // The login's game files before anything of the world is read from them (a lobby mod may play from the
+                // title, where nothing has opened them yet).
+                if let Err(e) = self.game_data() {
+                    log::warn!("game files: {e:#}");
+                }
                 match crate::net::map::compress::Codec::from_ffximain(
                     &std::fs::read(crate::dat::ffximain(&self.cfg.ffxi_dir())).unwrap_or_default(),
                 ) {
@@ -10757,6 +10865,11 @@ impl App {
                             ground: None,
                             name: login.name.clone(),
                             search_addr: login.search,
+                            catalogue_keys: {
+                                let keys = crate::config::active_server_keys(&self.cfg, Some(login.search));
+                                catalogue_cfg::pair_search_to_login(&catalogue_cfg::login_key(&self.cfg), &keys);
+                                keys
+                            },
                             searches: Vec::new(),
                             aug_no_mark: None,
                             search: None,
@@ -10853,6 +10966,7 @@ impl App {
                             camst: camera::State::new(),
                             last_status: 0,
                             auto_lock: true,
+                            closest: target::Closest::new(self.cfg.closest_auto_target),
                             models: HashMap::new(),
                             models_loading: HashSet::new(),
                             zone_uploading: None,
@@ -11151,6 +11265,7 @@ impl App {
                             info_win: None,
                             info_page: std::cell::Cell::new((0, 0, 1)),
                             win_hits: Default::default(),
+                            over_mod_hud: Vec::new(),
                             ptr_button: (false, false),
                             ctr_hold: None,
                             event_ext: [0; 24],
@@ -11263,6 +11378,7 @@ impl App {
                             ambient: None,
                             servmes: None,
                             servmes_armed: true,
+                            mod_updates: Default::default(),
                             ranking: Default::default(),
                             world_name,
                             res_rdy: ResRdy::default(),
@@ -15254,6 +15370,7 @@ impl App {
         let window = f.window;
         self.input.begin_frame(f);
         let Phase::World(world) = &mut self.phase else { return };
+        world.lua.set_game_keys(&self.input.bindings);
         // The software keyboard first: open, it is the focused window and takes the frame's presses.
         swkbd::update(world, self.game_ui.as_ref(), &mut self.input);
         if world.swkbd_reopen && world.in_scene() {
@@ -15267,11 +15384,12 @@ impl App {
         garden::update(world, dt);
         // The map window's keys and animations (FUN_101ef0a0); it goes once its fade-out ends, reopening the main menu
         // it came from (LAB_101faff0).
+        // Not a press a classic mod window holds (a hotbar slot dragged over the map).
         let k = self.ui_k;
         let drag = self
             .press_at
             .zip(self.last_cursor)
-            .filter(|_| self.left_down)
+            .filter(|_| self.left_down && !(!world.modern && lua::holds_pointer(&world.lua)))
             .map(|(a, b)| ((b.0 - a.0) as f32 * k.0, (b.1 - a.1) as f32 * k.1));
         // Cursor mode's mouse (FUN_101ef0a0): the pointer while shown (mouse +0x4e) and the window active. After a
         // cursor move hid it, it shows again once it is more than 2 px from where it was hidden in all (CursorMoved
@@ -16100,8 +16218,10 @@ impl App {
                     // Audio opened on the empty folder (and the title music failed): open it on the new files.
                     self.audio = None;
                     self.audio_tried = false;
+                    self.music_installed = crate::dat::installed(&self.cfg.main_ffxi_dir());
                     self.index = None;
                     self.keys_table = None;
+                    crate::dat::dll_files_changed();
                     self.game_ui_state = LoadState::Idle;
                     self.flyover_state = LoadState::Idle;
                     self.cfg.installed = true;
@@ -16110,7 +16230,7 @@ impl App {
                     if let Err(e) = self.cfg.save() {
                         log::warn!("saving the config: {e:#}");
                     }
-                    self.updates = Some(updater::start(self.cfg.ffxi_dir(), uses_playonline(&self.cfg)));
+                    self.updates = Some(updater::start(self.cfg.main_ffxi_dir(), uses_playonline(&self.cfg)));
                 }
                 firstrun::Action::Begin(dir) => {
                     self.cfg.game_dir = dir;
@@ -16244,7 +16364,11 @@ impl App {
                         page: false,
                         events: Vec::new(),
                     };
-                    let shown = if self.login_error.is_some() || self.twofa.is_some() || self.update_ui.is_some() {
+                    let shown = if self.login_error.is_some()
+                        || self.twofa.is_some()
+                        || self.update_ui.is_some()
+                        || self.login_catalogue.is_some()
+                    {
                         &none
                     } else {
                         &input
@@ -16253,7 +16377,10 @@ impl App {
                     let modern_ui = self.cfg.modern_ui;
                     let mut view = None;
                     let update_help = self.update_ui.as_ref().map(|u| u.help());
-                    let help_over = update_help.as_deref().or_else(|| self.twofa.as_ref().map(|t| t.help()));
+                    let help_over = update_help
+                        .as_deref()
+                        .or_else(|| self.login_catalogue.as_ref().map(|c| c.help()))
+                        .or_else(|| self.twofa.as_ref().map(|t| t.help()));
                     // Not retail: Update while something is out of date.
                     let update = self.updates.as_ref().is_some_and(|s| s.lock().unwrap().any());
                     let chosen = login_window(
@@ -16348,6 +16475,21 @@ impl App {
                     }
                     // The two-factor window over the form (client/twofa.rs).
                     if let Some(t) = self.twofa.as_mut() {
+                        // Game files: a folder picked is the server's once it holds the game files.
+                        if let Some(dir) = t.take_picked() {
+                            let r = firstrun::existing(&dir).map_err(|e| format!("{e:#}")).and_then(|g| {
+                                match crate::config::game_files_missing(&g.join("FINAL FANTASY XI")) {
+                                    Some(m) => Err(format!("No {m} in {}: pick a full game folder.", g.display())),
+                                    None => Ok(g),
+                                }
+                            });
+                            if let Ok(g) = &r {
+                                let server = self.cfg.server.trim().to_string();
+                                self.cfg.set_server_game_dir(&server, Some(g.clone()));
+                                save |= self.drive.login.is_none() || crate::config::is_copy();
+                            }
+                            t.folder_set(r.map(Some));
+                        }
                         let mut tv = None;
                         let act = twofa::window(lu, &input, size, t, busy, &mut sounds, modern_ui.then_some(&mut tv));
                         if let Some(v) = &tv {
@@ -16361,6 +16503,12 @@ impl App {
                         }
                         match act {
                             Some(twofa::Act::Close) => self.twofa = None,
+                            Some(twofa::Act::DefaultFolder) => {
+                                let server = self.cfg.server.trim().to_string();
+                                self.cfg.set_server_game_dir(&server, None);
+                                save |= self.drive.login.is_none() || crate::config::is_copy();
+                                t.folder_set(Ok(None));
+                            }
                             Some(twofa::Act::Copy(code)) => {
                                 log::info!("clipboard: copied {} chars", code.chars().count());
                                 ctx.copy_text(code);
@@ -16376,6 +16524,52 @@ impl App {
                                     app.twofa_send(Command::ChangePassword, p, otp, new)
                                 }));
                             }
+                            None => {}
+                        }
+                    }
+                    // Server catalogue repo over the form.
+                    if let Some(c) = self.login_catalogue.as_mut() {
+                        let mut cv = None;
+                        let act =
+                            login_catalogue::window(lu, &input, size, c, &mut sounds, modern_ui.then_some(&mut cv));
+                        if let Some(v) = &cv {
+                            self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).twofa_window(
+                                ctx,
+                                window,
+                                self.cfg.modern_scale,
+                                self.ui_k,
+                                v,
+                            );
+                        }
+                        match act {
+                            Some(login_catalogue::Act::Save) => {
+                                if let Some(keys) = c.save() {
+                                    if let Some(a) = self.audio.as_mut() {
+                                        a.ui(crate::audio::Ui::Select);
+                                    }
+                                    if let Some(m) = self.lobby_settings.as_mut().and_then(|s| s.mods_mut()) {
+                                        m.refetch_server(keys);
+                                    }
+                                    self.login_catalogue = None;
+                                } else if let Some(a) = self.audio.as_mut() {
+                                    a.ui(crate::audio::Ui::Error);
+                                }
+                            }
+                            Some(login_catalogue::Act::Clear) => {
+                                if let Some(keys) = c.clear() {
+                                    c.text.clear();
+                                    if let Some(a) = self.audio.as_mut() {
+                                        a.ui(crate::audio::Ui::Select);
+                                    }
+                                    if let Some(m) = self.lobby_settings.as_mut().and_then(|s| s.mods_mut()) {
+                                        m.refetch_server(keys);
+                                    }
+                                    self.login_catalogue = None;
+                                } else if let Some(a) = self.audio.as_mut() {
+                                    a.ui(crate::audio::Ui::Error);
+                                }
+                            }
+                            Some(login_catalogue::Act::Close) => self.login_catalogue = None,
                             None => {}
                         }
                     }
@@ -16417,6 +16611,8 @@ impl App {
                             // New and changed DATs: the next login opens the index again.
                             if out.reload {
                                 self.index = None;
+                                crate::dat::dll_files_changed();
+                                self.music_installed = crate::dat::installed(&self.cfg.main_ffxi_dir());
                                 // The next login sends the patched files' version.
                                 // At once: the restart below starts a client that reads it.
                                 if self.cfg.follow_applied_version()
@@ -16589,14 +16785,22 @@ impl App {
                         && let Some(s) = self.updates.clone()
                     {
                         self.viewer_asked = true;
-                        self.update_ui = Some(updater::UpdateUi::open(s, self.cfg.ffxi_dir()));
+                        self.update_ui = Some(updater::UpdateUi::open(s, self.cfg.main_ffxi_dir()));
                     }
                     match chosen.filter(|_| self.login_error.is_none()) {
                         Some(LoginChoice::Exit) => self.exit_requested = true,
-                        Some(LoginChoice::TwoFa) => self.twofa = Some(twofa::TwoFa::new()),
+                        Some(LoginChoice::TwoFa) => {
+                            let own = self.cfg.server_game_dir(&self.cfg.server);
+                            self.twofa = Some(twofa::TwoFa::new().folders(own, &self.cfg.game_dir));
+                        }
+                        Some(LoginChoice::Catalogue) if !is_playonline(&self.cfg.server) => {
+                            let login = catalogue_cfg::login_key(&self.cfg);
+                            let keys = catalogue_cfg::catalogue_keys_for_cfg(&self.cfg);
+                            self.login_catalogue = Some(login_catalogue::LoginCatalogue::new(login, keys));
+                        }
                         Some(LoginChoice::Update) => {
                             if let Some(s) = self.updates.clone() {
-                                self.update_ui = Some(updater::UpdateUi::open(s, self.cfg.ffxi_dir()));
+                                self.update_ui = Some(updater::UpdateUi::open(s, self.cfg.main_ffxi_dir()));
                             }
                         }
                         Some(LoginChoice::Picked(_) | LoginChoice::Forget(..)) => {}
@@ -16807,7 +17011,7 @@ impl App {
                             }
                             // lobycwin and our settings screen over the title; modern: both pages of one Config panel.
                             if let Some(c) = self.lobby_cfg.as_mut().filter(|_| modern_title) {
-                                c.owned = self.installed;
+                                c.owned = self.music_installed;
                                 if modern::lobby_config_settings(c) && self.lobby_settings.is_none() {
                                     let mut s = settings::SettingsUi::open(&self.cfg, window);
                                     s.monitors = self.monitors.clone();
@@ -16857,7 +17061,7 @@ impl App {
                                     save = true;
                                 }
                             } else if let Some(c) = self.lobby_cfg.as_mut() {
-                                c.owned = self.installed;
+                                c.owned = self.music_installed;
                                 if self.lobby_settings.is_none() {
                                     let mut outs = Vec::new();
                                     for ev in &input.events {
@@ -17841,6 +18045,9 @@ impl App {
                             let mut s = settings::SettingsUi::open_kind(&self.cfg, window, settings::Kind::Settings);
                             s.in_game = true;
                             s.scope_at = Some(uiconf::at(world));
+                            s.catalogue_keys = crate::config::active_server_keys(&self.cfg, Some(world.search_addr));
+                            s.catalogue_login_key = catalogue_cfg::login_key(&self.cfg);
+                            catalogue_cfg::pair_search_to_login(&s.catalogue_login_key, &s.catalogue_keys);
                             world.modmgr = Some(modern::ModMgr::new(s, world.lua.settings_pages(&self.cfg.mods), id));
                         }
                     }
@@ -18021,7 +18228,7 @@ impl App {
             && let (Some(a), Phase::Characters { .. }) = (self.audio.as_mut(), &self.phase)
         {
             // FUN_1023ae50: a new title music choice starts at once.
-            a.title_music(self.lobby_values.get(0xaf), self.installed);
+            a.title_music(self.lobby_values.get(0xaf), self.music_installed);
         }
         if lobby_apply.volume {
             self.cfg.game.store(None, &self.lobby_values);
@@ -18221,7 +18428,7 @@ impl App {
     /// Parses the lobby DATs and font on a worker thread.
     fn load_game_ui(&mut self) {
         self.game_ui_state = LoadState::Loading;
-        if firstrun::needed(&self.cfg.ffxi_dir()) {
+        if firstrun::needed(&self.cfg.main_ffxi_dir()) {
             self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
             self.game_ui_state = LoadState::Failed;
             return;
@@ -18698,6 +18905,7 @@ impl App {
             synth::update(w);
             resttick::update(w);
             servmes::frame(w);
+            modupdates::frame(w);
             ranking::frame(w);
             // A server's certificate pin that could not be saved: told once a run.
             if let Some(n) = crate::net::tls::take_notice() {
@@ -18789,6 +18997,7 @@ impl App {
                 .synth_events
                 .iter()
                 .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+            w.lua.synth_keys = self.synth_events.iter().any(|e| matches!(e, egui::Event::Key { .. }));
         }
         raw.events.append(&mut self.synth_events);
         self.numpad_presses.append(&mut self.numpad_synth);
@@ -18810,7 +19019,7 @@ impl App {
         let phase = &mut self.phase;
         let mut to_mods = |b: &[u8], a: [f32; 6], on: bool| match phase {
             Phase::World(w) => lua::input::pad_filter(w, b, a, on),
-            _ => Vec::new(),
+            _ => gamepad::Taken::default(),
         };
         #[cfg(windows)]
         self.gamepad.set_window(&gfx.window);
@@ -18820,6 +19029,9 @@ impl App {
         self.gamepad.rumble(&self.cfg, gfx.window.has_focus(), sum, dt);
         if let Phase::World(w) = &mut self.phase {
             Self::controller_window(&mut self.cfg, &mut self.gamepad, w, pad.capture.as_ref(), dt);
+        }
+        if let Phase::World(w) = &mut self.phase {
+            lua::input::pad_mapped(w, pad.mapped, pad.slots);
         }
         self.input.set_pad(pad.pad);
         self.input.set_stick(pad.stick);

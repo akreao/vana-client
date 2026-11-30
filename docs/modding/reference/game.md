@@ -799,7 +799,7 @@ The entity a target tag names, as text commands understand them, or a player fou
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `tag` | `string` | yes | One of: a tag `t` (your target), `me`, `bt` (your party's battle target), `pet`, `ht` (the call-for-help target), `scan` (the Wide Scan tracked entity), with or without `<>`; a party slot `p0` to `p5` or alliance slot `a10` to `a15`, `a20` to `a25` (with or without `<>`); a player's name (any case); or a server id written as a number (decimal, or hex as `0x1A2B`). |
+| `tag` | `string` | yes | One of: a tag `t` (your target), `st` (the sub-target cursor's pick, while a sub-target prompt is up), `stpc`, `stnpc`, `stpt` or `stal` (the same pick, while the prompt up is one a text command or macro opened with that tag: players only, NPCs and monsters only, the party list's cursor, the alliance list's cursor; nil under a prompt a menu opened, where `st` still answers), `me`, `bt` (your party's battle target), `pet`, `ht` (the call-for-help target), `scan` (the Wide Scan tracked entity), with or without `<>`; a party slot `p0` to `p5` or alliance slot `a10` to `a15`, `a20` to `a25` (with or without `<>`); a player's name (any case); or a server id written as a number (decimal, or hex as `0x1A2B`). |
 
 **Returns** `Entity?`: see [Entity](types.md#entity). nil when the tag names nobody, or the entity is not in range. A name finds players (and yours or your party's pets and trusts), not NPCs or monsters.
 
@@ -1131,6 +1131,8 @@ The map record for where you stand, and how the map window shows it. Use it with
 | `owned` | `boolean` | `kind == "map"`. |
 | `zone` | `integer` | The zone the map belongs to. |
 | `number` | `integer` | The map's number within the zone. |
+| `key` | `integer` | The record's sub-map key: in a zone with several map pages, which page this record is. 0 in most zones. |
+| `sub_key` | `integer` | The sub-map key under the player. The map's points of interest (survival guides, home points and the like, in file 55504) each carry a key, and the map window shows those whose key is this one. Equal to `key`, except where the floor's sub-key has no map of its own and the zone's key-0 map is shown: then `key` is 0, and the map window shows no points unless some carry `sub_key`. |
 | `file` | `integer` | The map image's game file id (`res.dat(file)` reads it). |
 | `scale` | `integer` | The map's scale value. |
 | `origin` | `{x: integer, y: integer}` | The image's top left corner, in map pixels. |
@@ -1166,7 +1168,7 @@ window puts its markers there over NO MAP); nil where no map exists or the recor
 
 **Returns** `integer?, integer?`: two values, the pixel's x and y on the image (0, 0 its top left). A point off the map gives values outside 0 to 511. Both nil when there is no map (see `game.map`).
 
-**Errors** "game state is not available here" in the lobby or a chat filter; "the game's UI data is not available here (only in the mod phase)" in a key or mouse filter, a packet hook, the entry file or a `load` handler; an error when `x` or `z` is not a number.
+**Errors** "game state is not available here" in the lobby or a chat filter; "the game's UI data is not available here (only in the mod phase)" in a key or mouse filter or a packet hook; an error when `x` or `z` is not a number.
 
 **Example**
 

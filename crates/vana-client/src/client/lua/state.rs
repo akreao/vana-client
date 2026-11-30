@@ -8,6 +8,10 @@ use mlua::{Lua, Table};
 /// What the mod phase reads from the UI for the mods (shared as app data): the map grid as <pos> shows it.
 #[derive(Default)]
 pub(super) struct FrameInfo {
+    /// The game's key bindings (the client's Input table: three per key function, flags << 8 | DIK), for binds.users.
+    pub game_keys: Vec<[u16; 3]>,
+    /// Every running mod's binds this frame (mod id, combination), for binds.users.
+    pub all_binds: Vec<(String, super::input::Combo)>,
     pub grid: String,
     grid_at: Option<std::time::Instant>,
     /// The window in pixels, and UI units per pixel (the classic layout's stretch).
@@ -85,7 +89,9 @@ fn vec3(lua: &Lua, v: glam::Vec3) -> mlua::Result<Table> {
 }
 
 /// A target tag ("t", "<st>", "bt", "pet", "me", "ht", "scan", "lastst", "p0".."p5", "a10".."a25"), a player's name or a server
-/// id: (id, index).
+/// id: (id, index). "st" is the sub-target cursor's pick while a prompt is up, and "stpc", "stnpc", "stpt" and "stal"
+/// the same while the cursor up is one a text command's own tag opened, not a menu's (text commands open a prompt
+/// for them instead, so they are resolved here).
 pub(super) fn by_tag(w: &World, tag: &str) -> Option<(u32, u16)> {
     let inner = tag.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
     let slot = match inner.as_bytes() {
@@ -96,6 +102,9 @@ pub(super) fn by_tag(w: &World, tag: &str) -> Option<(u32, u16)> {
     if let Some(k) = slot {
         let m = w.party.slots().slots.get(k).cloned().flatten()?;
         return Some((m.id, m.index));
+    }
+    if ["st", "stpc", "stnpc", "stpt", "stal"].contains(&inner.as_str()) {
+        return super::super::target::subtarget_tagged(w, &inner);
     }
     let tagged = format!("<{inner}>");
     let probe = if ["t", "me", "bt", "scan", "pet", "ht", "lastst"].contains(&inner.as_str()) {
@@ -374,6 +383,10 @@ pub(super) fn install(lua: &Lua, game: &Table) -> mlua::Result<()> {
             t.set("owned", show == Show::Map)?;
             t.set("zone", r.zone)?;
             t.set("number", r.num)?;
+            // The shown record's key, and the sub-key under the player that the map window matches points (file
+            // 55504) against (MapWin::key, +0x102): they differ where that sub-key has no record and key 0 is shown.
+            t.set("key", r.key)?;
+            t.set("sub_key", super::super::map::sub_key(w, -1, true))?;
             t.set("file", r.file_id())?;
             t.set("scale", r.scale)?;
             let o = lua.create_table()?;

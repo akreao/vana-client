@@ -90,6 +90,171 @@ pub fn known_servers_path() -> PathBuf {
     }
 }
 
+pub fn server_catalogues_path() -> PathBuf {
+    match std::env::var_os("FFXI_CONFIG") {
+        Some(p) => PathBuf::from(p).with_file_name("server_catalogues.json"),
+        None => data_dir().join("server_catalogues.json"),
+    }
+}
+
+pub fn server_catalogue_key_search(ip: std::net::Ipv4Addr, port: u16) -> String {
+    format!("{ip}-{port}")
+}
+
+pub fn server_catalogue_key_login(host: &str, auth_port: u16) -> String {
+    format!("{}-{auth_port}", host.trim().to_ascii_lowercase())
+}
+
+pub fn active_server_keys(cfg: &Config, search: Option<(std::net::Ipv4Addr, u16)>) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some((ip, port)) = search {
+        keys.push(server_catalogue_key_search(ip, port));
+    }
+    let login = server_catalogue_key_login(&cfg.server, cfg.auth_port);
+    if keys.first().is_some_and(|s| *s != login) {
+        keys.push(login);
+    } else if search.is_none() && !cfg.server.trim().is_empty() {
+        keys.push(login);
+    }
+    keys
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerCatalogueEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mods: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dats: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Search IP-port key rows only: the login host-port key for this server (so lobby Save does not touch other servers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub paired_login: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerCatalogues {
+    #[serde(default = "server_catalogues_format")]
+    format: u32,
+    #[serde(default)]
+    servers: std::collections::BTreeMap<String, ServerCatalogueEntry>,
+}
+
+fn server_catalogues_format() -> u32 {
+    1
+}
+
+impl ServerCatalogues {
+    pub fn load() -> Self {
+        let path = server_catalogues_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                log::warn!("server catalogues: {}: {e}", path.display());
+                return Self::default();
+            }
+        };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            log::warn!("server catalogues: {} does not read ({e}); ignored", path.display());
+            Self::default()
+        })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = server_catalogues_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let mut f = std::fs::File::create(&tmp)?;
+        use std::io::Write;
+        f.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn get(&self, key: &str) -> Option<&ServerCatalogueEntry> {
+        self.servers.get(key)
+    }
+
+    pub fn set(&mut self, key: &str, entry: ServerCatalogueEntry) {
+        if entry.repo.is_empty() && entry.mods.is_none() && entry.dats.is_none() {
+            self.servers.remove(key);
+        } else {
+            self.servers.insert(key.to_string(), entry);
+        }
+    }
+
+    pub fn clear(&mut self, key: &str) {
+        self.servers.remove(key);
+    }
+
+    pub fn list(&self) -> impl Iterator<Item = (&String, &ServerCatalogueEntry)> {
+        self.servers.iter()
+    }
+
+    pub fn url_for(&self, keys: &[String], list_file: &str) -> Option<String> {
+        for key in keys {
+            let Some(e) = self.servers.get(key) else { continue };
+            let raw = if list_file == "mods.json" {
+                e.mods.clone().or_else(|| (!e.repo.is_empty()).then(|| e.repo.clone()))
+            } else {
+                e.dats.clone().or_else(|| (!e.repo.is_empty()).then(|| e.repo.clone()))
+            };
+            let Some(v) = raw.filter(|s| !s.is_empty()) else { continue };
+            if v.starts_with("http") {
+                return Some(v);
+            }
+            if let Some(u) = expand_server_catalogue(&v, list_file) {
+                return Some(u);
+            }
+            if v.starts_with('/') || v.contains(std::path::MAIN_SEPARATOR) {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+/// `owner/repo` or `owner/repo@branch` → raw JSON URL under `catalogue/` (default branch `master`).
+pub fn expand_server_catalogue(repo: &str, list_file: &str) -> Option<String> {
+    let trimmed = repo.trim().trim_end_matches('/').trim_end_matches(".git");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (repo_part, branch) = match trimmed.rsplit_once('@') {
+        Some((left, right)) if left.contains('/') && !left.contains("://") => (left, right.trim()),
+        _ => (trimmed, "master"),
+    };
+    let mut s = repo_part.to_string();
+    if let Some(rest) = s.strip_prefix("https://raw.githubusercontent.com/") {
+        let base = rest.trim_end_matches('/');
+        if base.ends_with("/master") || base.ends_with("/main") {
+            return Some(format!("https://raw.githubusercontent.com/{base}/catalogue/{list_file}"));
+        }
+        return Some(format!("https://raw.githubusercontent.com/{base}/{branch}/catalogue/{list_file}"));
+    }
+    if let Some(rest) = s.strip_prefix("https://github.com/") {
+        s = rest.to_string();
+    }
+    if s.contains("://") {
+        return None;
+    }
+    if s.starts_with('/') || (cfg!(windows) && s.contains(':')) {
+        return Some(PathBuf::from(s).join("catalogue").join(list_file).to_string_lossy().into_owned());
+    }
+    if s.contains('/') && !s.starts_with('/') {
+        return Some(format!("https://raw.githubusercontent.com/{s}/{branch}/catalogue/{list_file}"));
+    }
+    None
+}
+
 /// The change notes an update left for the restarted client (client/notes.rs): in the data dir, or beside an
 /// FFXI_CONFIG copy.
 pub fn whats_new_path() -> PathBuf {
@@ -118,6 +283,10 @@ pub(crate) fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| app_dir(dirs::config_dir()).join("config.json"))
 }
+
+/// Interface Size's range in percent (Settings steps it by 5). The low end is for scaled desktops: egui multiplies
+/// the monitor's scale into the layer's size, so 20% at 300% is what 60% is at 100%.
+pub const MODERN_SCALE: (u32, u32) = (20, 150);
 
 /// Menu Size's steps of a `window` after the window's, as (fraction, size): 95 %, 90 % ... while the height stays
 /// 512 or more (the v5 tool). Settings lists them; a first start (client/screen.rs) picks one.
@@ -164,6 +333,11 @@ fn same_server(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// A server's key in `server_game_dirs`: as same_server compares them.
+fn server_key(server: &str) -> String {
+    server.trim().to_ascii_lowercase()
+}
+
 /// What a server's rest ticks look like, as learnt (client/resttick.rs keeps it moving).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,6 +366,14 @@ pub struct Config {
     pub pol_id: String,
     /// Logins that worked, most recent first: the login screen's Server and Account lists (not retail).
     pub logins: Vec<SavedLogin>,
+    /// A server's own game folder (Account > Game files), by server name (trimmed, lowercase), for a server whose text
+    /// ids follow older or newer game files than `game_dir`'s, such as one that pins its own copy. Not retail, where
+    /// each server ships its install.
+    pub server_game_dirs: std::collections::BTreeMap<String, PathBuf>,
+    /// The game folder this login uses: its server's in `server_game_dirs`, none for `game_dir` (set by
+    /// enter_server_game_dir at login).
+    #[serde(skip)]
+    pub login_game_dir: Option<PathBuf>,
     /// The login screen's Remember password (not retail), and the password sealed for this server and account
     /// (secret.rs; hex, empty when none).
     pub remember_password: bool,
@@ -255,6 +437,9 @@ pub struct Config {
     /// Not retail (Settings' Lamp Lights): real point lights at the zones' lamps in place of their baked lamplight
     /// (client/lamps.rs).
     pub lamp_lights: bool,
+    /// Auto-target picks the closest monster fighting our side (in front first, else behind) and keeps us engaged;
+    /// not retail (the server picks in a front cone, or lets us go).
+    pub closest_auto_target: bool,
     /// Not retail (Settings' Light Shading Smooth): the scenery's point lights per pixel with a soft edge, in place of
     /// retail's per-vertex lights with a hard cut at the range.
     pub smooth_lights: bool,
@@ -630,6 +815,8 @@ impl Default for Config {
             username: String::new(),
             pol_id: String::new(),
             logins: Vec::new(),
+            server_game_dirs: Default::default(),
+            login_game_dir: None,
             remember_password: false,
             saved_password: String::new(),
             trust_computer: false,
@@ -661,6 +848,7 @@ impl Default for Config {
             language: "en".into(),
             notes_seen: env!("CARGO_PKG_VERSION").into(),
             lamp_lights: true,
+            closest_auto_target: true,
             smooth_lights: false,
             material_maps: 0,
             actor_shadows: 0,
@@ -729,6 +917,20 @@ impl Default for Config {
     }
 }
 
+/// What a "FINAL FANTASY XI" folder lacks of the files a login reads first (its file tables, FFXiMain.dll); none:
+/// it can be a server's game folder.
+pub fn game_files_missing(ffxi_dir: &std::path::Path) -> Option<&'static str> {
+    if !ffxi_dir.join("VTABLE.DAT").is_file() {
+        Some("VTABLE.DAT")
+    } else if !ffxi_dir.join("FTABLE.DAT").is_file() {
+        Some("FTABLE.DAT")
+    } else if !crate::dat::ffximain(ffxi_dir).is_file() {
+        Some("FFXiMain.dll")
+    } else {
+        None
+    }
+}
+
 impl Config {
     /// The cursor's on-screen scale for a window `height` pixels high.
     pub fn cursor_scale(&self, height: u32) -> f32 {
@@ -776,7 +978,7 @@ impl Config {
     /// The lobby version follows the game files, as retail's does: a patch applied here (crate::patch's stamp file)
     /// newer than the saved `client_version` replaces it. A newer or hand-written saved value stays. Whether it moved.
     pub fn follow_applied_version(&mut self) -> bool {
-        let Some(applied) = crate::patch::applied_version_cached(&self.ffxi_dir()) else { return false };
+        let Some(applied) = crate::patch::applied_version_cached(&self.main_ffxi_dir()) else { return false };
         match (crate::patch::version_key(&applied), crate::patch::version_key(&self.client_version)) {
             (Some(a), Some(saved)) if a > saved => {
                 log::info!("client version {} -> {applied} (game files patched)", self.client_version);
@@ -864,6 +1066,40 @@ impl Config {
     /// Drops a saved login (with its password); with no account, every login of the server.
     pub fn forget_login(&mut self, server: &str, username: Option<&str>) {
         self.logins.retain(|l| !(same_server(&l.server, server) && username.is_none_or(|u| l.username == u)));
+        // The server's last login gone: its game folder too.
+        if !self.logins.iter().any(|l| same_server(&l.server, server)) {
+            self.server_game_dirs.remove(&server_key(server));
+        }
+    }
+
+    /// The server's own game folder (the one holding "FINAL FANTASY XI"), if it has one.
+    pub fn server_game_dir(&self, server: &str) -> Option<&std::path::Path> {
+        self.server_game_dirs.get(&server_key(server)).map(PathBuf::as_path)
+    }
+
+    /// Gives the server its own game folder; none: `game_dir` again.
+    pub fn set_server_game_dir(&mut self, server: &str, dir: Option<PathBuf>) {
+        match dir {
+            Some(d) => self.server_game_dirs.insert(server_key(server), d),
+            None => self.server_game_dirs.remove(&server_key(server)),
+        };
+    }
+
+    /// At login: the form's server's game folder (server_game_dirs, else `game_dir`) is the one ffxi_dir names from here
+    /// on. Err: that folder has no game files left.
+    pub fn enter_server_game_dir(&mut self) -> Result<(), String> {
+        let dir = self.server_game_dir(&self.server).map(PathBuf::from);
+        if let Some(d) = &dir
+            && let Some(missing) = game_files_missing(&d.join("FINAL FANTASY XI"))
+        {
+            return Err(format!(
+                "No game files in {} ({missing} missing), this server's game folder: choose another in Account > Game \
+                 files.",
+                d.display()
+            ));
+        }
+        self.login_game_dir = dir;
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -873,7 +1109,13 @@ impl Config {
         Ok(())
     }
 
+    /// The game files in use: this login's server's own folder (login_game_dir), else `game_dir`'s.
     pub fn ffxi_dir(&self) -> PathBuf {
+        self.login_game_dir.as_ref().unwrap_or(&self.game_dir).join("FINAL FANTASY XI")
+    }
+
+    /// `game_dir`'s game files, whatever the login: the ones the updater patches and the first start installs.
+    pub fn main_ffxi_dir(&self) -> PathBuf {
         self.game_dir.join("FINAL FANTASY XI")
     }
 
@@ -1154,6 +1396,41 @@ mod tests {
         assert_eq!(c.upscale_debug, 0);
     }
 
+    /// A server's game folder: named by any spelling of the server, used from its login on (not saved as in use), a
+    /// folder without game files refused, and dropped with the server's last login.
+    #[test]
+    fn server_game_folder() {
+        let base = std::env::temp_dir().join(format!("vana-serverdir-{}", std::process::id()));
+        let own = base.join("own");
+        std::fs::create_dir_all(own.join("FINAL FANTASY XI")).unwrap();
+        let mut c = Config { game_dir: base.join("main"), server: " Catseye.example ".into(), ..Config::default() };
+        c.username = "u".into();
+        c.remember_login();
+        c.set_server_game_dir("catseye.EXAMPLE", Some(own.clone()));
+        assert_eq!(c.server_game_dir("Catseye.example"), Some(own.as_path()));
+        assert!(c.enter_server_game_dir().is_err_and(|e| e.contains("No game files")));
+        assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        std::fs::write(own.join("FINAL FANTASY XI").join("VTABLE.DAT"), b"").unwrap();
+        assert!(c.enter_server_game_dir().is_err_and(|e| e.contains("FTABLE.DAT missing")));
+        std::fs::write(own.join("FINAL FANTASY XI").join("FTABLE.DAT"), b"").unwrap();
+        // The DATs without the DLL: refused too, the login's folder unchanged.
+        assert!(c.enter_server_game_dir().is_err_and(|e| e.contains("FFXiMain.dll missing")));
+        assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        std::fs::write(own.join("FINAL FANTASY XI").join("FFXiMain.dll"), b"").unwrap();
+        assert_eq!(c.enter_server_game_dir(), Ok(()));
+        assert_eq!(c.ffxi_dir(), own.join("FINAL FANTASY XI"));
+        assert_eq!(c.main_ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        let out = written(&c);
+        assert!(out.get("login_game_dir").is_none() && out["server_game_dirs"]["catseye.example"].is_string(), "{out}");
+        // Another server: game_dir's files again.
+        c.server = "127.0.0.1".into();
+        assert_eq!(c.enter_server_game_dir(), Ok(()));
+        assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        c.forget_login("CATSEYE.example", Some("u"));
+        assert!(c.server_game_dirs.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The real config (when there is one) loses nothing through a load and a save (read only).
     #[test]
     fn real_config_round_trips() {
@@ -1168,6 +1445,31 @@ mod tests {
     fn regime_moved_with_a_config_copy() {
         assert_eq!(super::regime_moved(false), None);
         assert_eq!(super::regime_moved(true), Some(super::data_dir().join("regime")));
+    }
+
+    #[test]
+    fn expand_github_owner_repo_to_raw_url() {
+        let u = super::expand_server_catalogue("arusiasotto/vana-server-catalogue-template", "mods.json").unwrap();
+        assert_eq!(
+            u,
+            "https://raw.githubusercontent.com/arusiasotto/vana-server-catalogue-template/master/catalogue/mods.json"
+        );
+        let u = super::expand_server_catalogue("org/repo@main", "mods.json").unwrap();
+        assert_eq!(u, "https://raw.githubusercontent.com/org/repo/main/catalogue/mods.json");
+    }
+
+    #[test]
+    fn server_catalogue_url_for_repo_not_local_path() {
+        let mut store = super::ServerCatalogues::default();
+        store.set(
+            "login:example:54030",
+            super::ServerCatalogueEntry {
+                repo: "arusiasotto/vana-server-catalogue-template".into(),
+                ..Default::default()
+            },
+        );
+        let url = store.url_for(&["login:example:54030".into()], "mods.json").unwrap();
+        assert!(url.starts_with("https://raw.githubusercontent.com/"));
     }
 
     #[test]

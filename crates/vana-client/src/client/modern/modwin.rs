@@ -30,7 +30,10 @@ pub enum Click {
     /// An edge window's edge: "top", "bottom", "left", "right" or "free".
     Docked(&'static str),
     /// A canvas drag: element, phase (0 start, 1 move, 2 release), where.
-    CanvasDrag(usize, u8, f32, f32),
+    /// A canvas drag: element, phase, where in it, and whether a window or panel is under the pointer.
+    CanvasDrag(usize, u8, f32, f32, bool),
+    /// A right-click on the window off its elements, in window pixels from its top left.
+    Context(f32, f32),
     /// Where a canvas is on screen this frame, in window pixels: its origin, the part of it shown (min, max), the
     /// pixels per point, and whether it is on top under the pointer. The client keeps it so a HUD drag let go over it
     /// drops there (lua::window_click; it is no click on the window).
@@ -134,8 +137,20 @@ fn canvas(
                 }
                 p.text(at(*q), anchor, text, font, rgba(*colour));
             }
-            Cmd::Tip { r: q, title, text } => {
-                m.tip(ui, Rect::from_min_size(at([q[0], q[1]]), vec2(q[2], q[3])), title, text);
+            Cmd::Tip { r: q, title, text, icon } => {
+                let r = Rect::from_min_size(at([q[0], q[1]]), vec2(q[2], q[3]));
+                match icon {
+                    // With an icon: as a list row's tooltip (the icon beside the title).
+                    Some(i) => {
+                        if let Some(p) = ctx.input(|inp| inp.pointer.hover_pos())
+                            && r.contains(p)
+                            && ctx.layer_id_at(p) == Some(ui.layer_id())
+                        {
+                            icon_tip(m, ctx, gu, world, p, Some(*i), title, text);
+                        }
+                    }
+                    None => m.tip(ui, r, title, text),
+                }
             }
             Cmd::Icon { at: q, size, icon, tint } => {
                 if let Some((t, uv)) = icon_tex(m, ctx, gu, world, *icon) {
@@ -174,8 +189,13 @@ impl Click {
             Click::Canvas(i, x, y, right) => win.canvas_click(i, x, y, right),
             Click::CanvasHover(i, x, y) => win.canvas_hover(i, x, y),
             Click::Docked(side) => win.docked(side),
-            Click::CanvasDrag(i, phase, x, y) => win.canvas_drag(i, phase, x, y),
+            Click::CanvasDrag(i, phase, x, y, covered) => {
+                let (mut ev, se) = win.canvas_drag(i, phase, x, y);
+                model::Event::set_covered(&mut ev, covered);
+                (ev, se)
+            }
             Click::Fold(i, line) => win.fold(i, line),
+            Click::Context(x, y) => win.context(x, y),
             // The client takes these (lua::window_click).
             Click::Pick(_) | Click::CanvasAt(..) => (Vec::new(), Vec::new()),
         }
@@ -232,6 +252,8 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         {
             super::super::lua::close_popup_by(w, &mod_id, &win.id);
         }
+        let mut clicks = clicks;
+        context_click(p.ctx, shown, &mut clicks);
         for c in clicks {
             super::super::lua::window_click(w, &mod_id, &win.id, c);
         }
@@ -245,6 +267,52 @@ pub fn draw(p: &mut Panels, w: &mut World) {
     }
 }
 
+/// A tooltip by the pointer with an icon: the icon and the title on a line, the text under them (list rows, canvas
+/// and HUD tips that name an icon).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn icon_tip(
+    m: &super::Modern,
+    ctx: &egui::Context,
+    gu: Option<&super::super::game_ui::GameUi>,
+    world: Option<&super::super::World>,
+    at: egui::Pos2,
+    icon: Option<model::Icon>,
+    title: &str,
+    text: &str,
+) {
+    let tex = icon.and_then(|i| icon_tex(m, ctx, gu, world, i));
+    m.tip_framed(ctx, at, "window_tooltip", 320.0, |ui| {
+        ui.horizontal(|ui| {
+            if let Some((tex, uv)) = tex {
+                let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                ui.painter().image(tex, r, uv, Color32::WHITE);
+            }
+            ui.label(
+                RichText::new(title)
+                    .size(m.theme.ui)
+                    .family(egui::FontFamily::Name(super::STRONG.into()))
+                    .color(m.theme.color("gold")),
+            );
+        });
+        if !text.is_empty() {
+            super::gametext::label(ui, m, text, m.theme.small, m.theme.color("text"));
+        }
+    });
+}
+
+/// A right-click on window `r` that none of its elements took (a canvas's right-click is its own): its 'context', in
+/// window pixels from its top left.
+pub(super) fn context_click(ctx: &egui::Context, r: Option<Rect>, clicks: &mut Vec<Click>) {
+    let Some(r) = r else { return };
+    let Some(q) = ctx.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None }) else {
+        return;
+    };
+    if r.contains(q) && !clicks.iter().any(|c| matches!(c, Click::Canvas(_, _, _, true))) {
+        let ppp = ctx.pixels_per_point();
+        clicks.push(Click::Context((q.x - r.min.x) * ppp, (q.y - r.min.y) * ppp));
+    }
+}
+
 /// A list's columns widened to its cells in the modern list's font, and the width its rows need (an icon 24, each
 /// cell 8 beside its text).
 fn fit_list(
@@ -254,9 +322,14 @@ fn fit_list(
     columns: &[model::Col],
 ) -> (Vec<model::Col>, f32) {
     let small = FontId::proportional(m.theme.small);
-    model::fit_columns(columns, rows, 24.0, 8.0, |t| {
-        ctx.fonts_mut(|f| f.layout_no_wrap(t.to_string(), small.clone(), Color32::WHITE).size().x)
-    })
+    model::fit_columns(
+        columns,
+        rows,
+        24.0,
+        8.0,
+        |t| ctx.fonts_mut(|f| f.layout_no_wrap(t.to_string(), small.clone(), Color32::WHITE).size().x),
+        |t| super::items::tags_w(ctx, m, t),
+    )
 }
 
 /// The panel width a window's lists need: the rows, the scroll bar's 28 and the panel's margins (44).
@@ -358,6 +431,8 @@ pub(super) fn body(
     let hidden = win.hidden();
     // The cursor's element scrolls into view when it comes there, not every frame: the wheel can leave it.
     let came = win.moved("element", win.focus.then_some(win.at));
+    // A floated canvas: its bottom and the width it takes from what stands beside it.
+    let mut float: Option<(f32, f32)> = None;
     for (i, e) in win.elems.iter().enumerate() {
         if hidden[i] {
             continue;
@@ -365,7 +440,7 @@ pub(super) fn body(
         let here = win.focus && i == win.at;
         let follow = here && came;
         let top = ui.cursor().min.y;
-        match e {
+        let mut draw = |ui: &mut egui::Ui| match e {
             // The Timers' panels draw their sections, the minimap's its map (extras.rs).
             Elem::Timers { .. } | Elem::Map { .. } => {}
             Elem::Lines { lines, .. } => {
@@ -442,6 +517,8 @@ pub(super) fn body(
                     }
                 }
                 let mut pointed = None;
+                // The item of the cell under the pointer.
+                let mut pointed_item = None;
                 // Its cursor row scrolls into view when the row or the element's cursor moves there.
                 let row_moved = win.moved(&format!("row {i}"), Some(*at));
                 let out = kit::list(
@@ -476,6 +553,9 @@ pub(super) fn body(
                         }
                         if cols.is_empty() {
                             ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, r.cells.join("  "), small.clone(), ink);
+                            if ui.rect_contains_pointer(row.rect) {
+                                pointed_item = r.cell_items.first().copied().flatten();
+                            }
                         }
                         for (c, &(cx, cw, right)) in cols.iter().enumerate() {
                             let Some(cell) = r.cells.get(c) else { continue };
@@ -485,11 +565,22 @@ pub(super) fn body(
                                 pos2(row.rect.min.x + 10.0 + cx + cw - 4.0, row.rect.max.y),
                             );
                             let p = ui.painter().with_clip_rect(cr.intersect(row.rect));
+                            if ui.rect_contains_pointer(cr.intersect(row.rect)) {
+                                pointed_item = r.cell_items.get(c).copied().flatten();
+                            }
                             let ink = r.cell_colours.get(c).copied().flatten().map_or(ink, rgba);
-                            if right {
-                                p.text(pos2(cr.max.x - 2.0, cy), Align2::RIGHT_CENTER, cell, small.clone(), ink);
+                            let tags = r.cell_tags.get(c).filter(|t| !t.is_empty());
+                            let end = if right {
+                                let tw = tags.map_or(0.0, |t| super::items::tags_w(ctx, m, t));
+                                p.text(pos2(cr.max.x - 2.0 - tw, cy), Align2::RIGHT_CENTER, cell, small.clone(), ink)
+                                    .max
+                                    .x
                             } else {
-                                p.text(pos2(cr.min.x, cy), Align2::LEFT_CENTER, cell, small.clone(), ink);
+                                p.text(pos2(cr.min.x, cy), Align2::LEFT_CENTER, cell, small.clone(), ink).max.x
+                            };
+                            let mut tx = end + 8.0;
+                            for t in tags.into_iter().flatten() {
+                                tx = super::items::tag(&p, m, tx, cy, t) + 4.0;
                             }
                         }
                     },
@@ -499,6 +590,17 @@ pub(super) fn body(
                 }
                 if let Some(t) = pointed.and_then(|k| rows.get(k)).map(|r| r.tip.as_str()).filter(|t| !t.is_empty()) {
                     row_tip = Some(t);
+                }
+                if let (Some(item), Some(gu), Some(w), Some(at)) =
+                    (pointed_item, gu, world, ctx.input(|i| i.pointer.hover_pos()))
+                {
+                    super::items::tip(ctx, m, gu, w, at, item.id, item.ext(w));
+                } else if let (Some(t), Some(at)) = (
+                    pointed.and_then(|k| rows.get(k)).and_then(|r| r.hover.as_ref()),
+                    ctx.input(|i| i.pointer.hover_pos()),
+                ) && ctx.layer_id_at(at) == Some(ui.layer_id())
+                {
+                    icon_tip(m, ctx, gu, world, at, t.icon, &t.title, &t.text);
                 }
                 ui.add_space(6.0);
             }
@@ -552,6 +654,15 @@ pub(super) fn body(
                     let x = r.min.x + if listening { 16.0 } else { 10.0 };
                     ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, shown, small.clone(), c);
                     r
+                });
+                if ui.interact(field, ui.scope_id().with(("mod input", &win.id, i)), Sense::click()).clicked() {
+                    clicks.push(Click::Button(i, 0));
+                }
+            }
+            Elem::Input { label, text, lines, .. } if *lines > 1 => {
+                let caret = (here && win.edit).then_some(win.caret);
+                let (field, _) = kit::setting(ui, m, label, here, false, follow, |ui| {
+                    kit::field_lines(ui, m, text, caret, ui.available_width(), small.clone(), *lines)
                 });
                 if ui.interact(field, ui.scope_id().with(("mod input", &win.id, i)), Sense::click()).clicked() {
                     clicks.push(Click::Button(i, 0));
@@ -723,12 +834,17 @@ pub(super) fn body(
                     _ => {}
                 }
                 if let Some((x, y)) = at {
+                    // Any window or panel under the pointer (this one too): only the background layer is the HUD's.
+                    let covered = ctx.pointer_latest_pos().is_some_and(|q| {
+                        ctx.layer_id_at(q)
+                            .is_some_and(|l| !matches!(l.order, egui::Order::Background | egui::Order::Tooltip))
+                    });
                     if resp.drag_started() {
-                        clicks.push(Click::CanvasDrag(i, 0, x, y));
+                        clicks.push(Click::CanvasDrag(i, 0, x, y, covered));
                     } else if resp.drag_stopped() {
-                        clicks.push(Click::CanvasDrag(i, 2, x, y));
+                        clicks.push(Click::CanvasDrag(i, 2, x, y, covered));
                     } else if resp.dragged() {
-                        clicks.push(Click::CanvasDrag(i, 1, x, y));
+                        clicks.push(Click::CanvasDrag(i, 1, x, y, covered));
                     }
                 }
                 ui.add_space(6.0);
@@ -746,6 +862,20 @@ pub(super) fn body(
                 }
                 ui.add_space(4.0);
             }
+        };
+        if let Elem::Canvas { float: true, w: cw, h: ch, .. } = e {
+            // At the right edge, beside what follows: the elements after it narrow until they pass its bottom.
+            let r = Rect::from_min_size(pos2(ui.max_rect().max.x - cw, top), vec2(*cw, *ch));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            draw(&mut child);
+            float = Some((r.max.y + 6.0, cw + 12.0));
+            continue;
+        } else if let Some((_, fw)) = float.filter(|f| top < f.0) {
+            let mut beside = ui.available_rect_before_wrap();
+            beside.max.x -= fw;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(beside), |ui| draw(ui));
+        } else {
+            draw(ui);
         }
         // The tip of the element under the pointer.
         let span = Rect::from_min_max(pos2(ui.max_rect().min.x, top), pos2(ui.max_rect().max.x, ui.cursor().min.y));
@@ -754,6 +884,12 @@ pub(super) fn body(
         {
             hover_tip = Some(t);
         }
+    }
+    // A floated canvas taller than what stands beside it: the body reaches its bottom.
+    if let Some((bottom, _)) = float
+        && bottom > ui.cursor().min.y
+    {
+        ui.add_space(bottom - ui.cursor().min.y);
     }
     // The last input picks the help: after a key the cursor's, after the pointer moves what it rests on.
     let keys_id = egui::Id::unique(("mod help by keys", pid, &win.id));

@@ -1,6 +1,6 @@
 # `hud`
 
-The `hud` namespace draws things over the game: texts, filled rectangles, speech bubbles, bars, a map, PNG images, live
+The `hud` namespace draws things over the game: texts, filled rectangles and triangles, speech bubbles, bars, a map, PNG images, live
 portraits of actors and item, status, spell or ability icons. Each element has an id you choose. You create it once (`hud.text`, `hud.rect`, ...), change it with `hud.set`
 as things happen, and it stays on screen until you remove it; you do not redraw it every frame. HUD elements draw over
 the game world and the name plates and under every window, in the game world only, and they hide while the player has
@@ -23,6 +23,7 @@ end)
 | --- | --- |
 | [`hud.text(id, spec)`](#hudtext) | Creates or replaces a text. |
 | [`hud.rect(id, spec)`](#hudrect) | Creates or replaces a filled rectangle. |
+| [`hud.tri(id, spec)`](#hudtri) | Creates or replaces a filled triangle. |
 | [`hud.bubble(id, spec)`](#hudbubble) | Creates or replaces a speech bubble with a tail pointing at a place. |
 | [`hud.bar(id, spec)`](#hudbar) | Creates or replaces a bar filled from 0 to 1. |
 | [`hud.map(id, spec)`](#hudmap) | Creates or replaces a window onto the zone's map. |
@@ -64,10 +65,11 @@ hud.text("panel_text", {x = 20 + 8 * s, y = 200 + 10 * s, text = "Scaled with th
 | `y` | `number` | `0` | Its top edge, in window pixels; negative counts from the bottom edge. |
 | `visible` | `boolean` | `true` | `false` hides it (it keeps its fields, and takes no clicks while hidden). |
 | `layer` | `integer` | `0` | Elements on higher layers draw over those on lower ones. On the same layer, mods draw in their load order, and each mod's elements in the order it created them. |
+| `top` | `boolean` | `false` | Drawn over every window instead of under them, for a dragged item's ghost under the pointer. A top element takes no pointer: clicks, tooltips and drops reach what is under it, and `hud.bounds` does not give it. Clients released before it ignore it (the element stays under the windows). |
 | `anchor` | `string` | none | A modern [panel](ui.native.md#modern-panels)'s name: `x` and `y` become offsets from one of the panel's corners (`corner`), negative ones going left or up, so the element follows the panel. A hidden panel keeps its last place; an element anchored to a panel never drawn yet is not drawn either. HUD elements draw under the panels, so put them beside a panel, or where a hidden one was. `false` in `hud.set` goes back to the window. Not in the classic UI. |
 | `corner` | `string` | `"top_left"` | With `anchor`: the panel's corner the offsets count from, `"top_left"`, `"top_right"`, `"bottom_left"` or `"bottom_right"`. `{anchor = "party", y = -24}` stands just above the party window. |
 | `window` | `string` | `"hud"` | The HUD window the element belongs to. A HUD window is a group of your elements the client treats as one window: [`hud.opacity`](#hudopacity) sets its opacity, over everything its elements draw. |
-| `tip` | `string` or `table` | none | A tooltip shown while the pointer rests on the element: a string, or `{title = ..., text = ...}` (the title above the text; `\n` breaks lines). `false` in `hud.set` removes it. The modern UI shows it in its tooltip frame, the classic UI in a dark box by the pointer. |
+| `tip` | `string` or `table` | none | A tooltip shown while the pointer rests on the element: a string, or `{title = ..., text = ..., icon = {kind, id}}` (the title above the text; `\n` breaks lines; the icon, optional, beside the title in the modern UI, which clients released before it leave out). `false` in `hud.set` removes it. The modern UI shows it in its tooltip frame, the classic UI in a dark box by the pointer. |
 
 **Create and set.** Each create call (`hud.text`, `hud.rect`, ...) makes a new element from its spec: fields you leave
 out take their defaults. If your mod already has an element with that id, of any kind, it is replaced, keeping its
@@ -165,6 +167,39 @@ Creates or replaces a filled rectangle. Use it as a panel behind other elements,
 ```lua
 hud.rect("flash", {x = 0, y = 0, w = hud.screen().width, h = 6, colour = {255, 40, 40, 200}})
 timer.after(0.5, function() hud.remove("flash") end)
+```
+
+## `hud.tri`
+
+```lua
+hud.tri(id, spec)
+```
+
+Creates or replaces a filled triangle. Its corners are window pixels counted from the element's `x` and `y`, like a
+canvas `{type = "tri", x1, y1, ...}` command. Use it for pointers, chevrons and small markers without relying on font
+glyphs.
+
+**`spec` fields**
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `x`, `y`, `visible`, `layer` | | | As for [every element](#places-sizes-and-layers). |
+| `x1`, `y1`, `x2`, `y2`, `x3`, `y3` | `number` | `0` | The three corners in window pixels from `x` and `y`. |
+| `colour` | `{r, g, b, a}` | white | The fill colour. |
+
+Clicks use the triangle's axis-aligned bounding box, not the triangle itself. Clients released before it have no
+`hud.tri`: a mod that may run on one checks `if hud.tri then` and draws its marker another way.
+
+**Example**
+
+```lua
+local u = hud.screen().ui_scale
+-- A small gold chevron pointing down (window hotbars draw the same on canvas).
+hud.tri("mark", {
+  x = 100, y = 40,
+  x1 = -4 * u, y1 = 0, x2 = 4 * u, y2 = 0, x3 = 0, y3 = 5 * u,
+  colour = {215, 190, 120, 255},
+})
 ```
 
 ## `hud.bubble`
