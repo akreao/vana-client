@@ -310,6 +310,8 @@ fn part_matrix_at(slot: u32, now: f32) -> mat4x4<f32> {
 // Binding 0's texture again, sampled only through samp_clamp ('#' placements, tex0): GLSL gives each texture a
 // single sampler.
 @group(1) @binding(4) var tex_clamp: texture_2d<f32>;
+// Parallax (ours, material.rs heights): R8, 1 the surface's top; 1 x 1 where the texture has none.
+@group(1) @binding(5) var mat_height: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -408,6 +410,51 @@ fn surface(in: VertexOut) -> Surface {
         s.sky = 1.0 + 0.4 * u.modes.w * (n.y - s.nl.y);
     }
     return s;
+}
+
+// Parallax (ours): the point whose texture the eye sees through the relief the heights describe, its uv where the
+// ray into the surface first passes under them (layers marched, then the crossing between the last two). u.lod.y is
+// the relief's depth in height texels, 0 off. Faded out where a height texel falls under a few pixels. Takes
+// derivatives: call it before any branch on varyings.
+fn parallax(in: VertexOut) -> VertexOut {
+    var o = in;
+    if (u.lod.y <= 0.0 || u.modes.z < 0.5) {
+        return o;
+    }
+    let dp1 = dpdx(in.world);
+    let dp2 = dpdy(in.world);
+    let du1 = dpdx(in.uv);
+    let du2 = dpdy(in.uv);
+    let size = vec2<f32>(textureDimensions(mat_height));
+    let n = normalize(in.normal);
+    let v = normalize(u.eye.xyz - in.world);
+    let vn = dot(v, n);
+    let det = dot(n, cross(dp1, dp2));
+    let fade = 1.0 - smoothstep(1.0, 4.0, max(length(du1 * size), length(du2 * size)));
+    if (size.x < 2.0 || vn < 0.05 || abs(det) < 1e-12 || fade <= 0.0) {
+        return o;
+    }
+    // The gradients of u and v along the surface, the world length of a height texel, and the uv the ray runs over
+    // down to the full depth (its sideways run per unit of depth held at grazing angles).
+    let gu = (cross(dp2, n) * du1.x + cross(n, dp1) * du2.x) / det;
+    let gv = (cross(dp2, n) * du1.y + cross(n, dp1) * du2.y) / det;
+    let texel = 0.5 * (1.0 / (length(gu) * size.x) + 1.0 / (length(gv) * size.y));
+    let side = -(v - n * vn) / max(vn, 0.25);
+    let reach = vec2<f32>(dot(gu, side), dot(gv, side)) * u.lod.y * texel * fade;
+    let step = 1.0 / mix(24.0, 8.0, vn);
+    var d = 0.0;
+    var below = 1.0 - textureSampleGrad(mat_height, samp, in.uv, du1, du2).r;
+    var above = below;
+    for (var i = 0; i < 32 && d < below; i++) {
+        above = below - d;
+        d = d + step;
+        below = 1.0 - textureSampleGrad(mat_height, samp, in.uv + reach * d, du1, du2).r;
+    }
+    // Between the last layer above the relief and the first under it, where the two lines cross.
+    let under = d - below;
+    let at = select(d, d - step * under / max(above + under, 1e-5), d > 0.0);
+    o.uv = in.uv + reach * at;
+    return o;
 }
 
 // GGX specular for a light toward `l`, x N.L. Fades out at roughness 1, the value of textures without maps.
@@ -1009,7 +1056,8 @@ fn tex0(in: VertexOut) -> vec4<f32> {
 @fragment
 fn fs_opaque(in: VertexOut) -> @location(0) vec4<f32> {
     if (u.sun.w > 0.5) {
-        return lit_zone(in, tex0(in));
+        let p = parallax(in);
+        return lit_zone(p, tex0(p));
     }
     return shade(in, tex0(in) * in.color * 2.0);
 }
@@ -1085,10 +1133,11 @@ fn fs_alpha_test(in: VertexOut) -> @location(0) vec4<f32> {
 
 // MMB models with bit 31: blended by that alpha (SRCALPHA / INVSRCALPHA), alpha-tested only on '_' placements.
 fn blended(in: VertexOut) -> vec4<f32> {
-    let t = tex0(in);
+    let p = parallax(in);
+    let t = tex0(p);
     let a = clamp(t.a * in.color.a * 2.0, 0.0, 1.0);
     if (u.sun.w > 0.5) {
-        return vec4<f32>(lit_zone(in, t).rgb, a);
+        return vec4<f32>(lit_zone(p, t).rgb, a);
     }
     return vec4<f32>(shade(in, t * in.color * 2.0).rgb, a);
 }
@@ -1215,7 +1264,8 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
 fn fs_bump(in: VertexOut) -> @location(0) vec4<f32> {
     // Material Maps: our maps where the texture has them (the flat pair is 1 x 1), retail's Bp bump where it has none.
     if (u.modes.z > 0.5 && textureDimensions(mat_normal).x > 1u) {
-        return lit_zone(in, tex0(in));
+        let p = parallax(in);
+        return lit_zone(p, tex0(p));
     }
     let t0 = tex0(in);
     let t1 = textureSampleBias(bump_tex, bump_samp, in.uv, u.lod.x).rgb;

@@ -54,12 +54,14 @@ const PLACES: [Place; 2] = [
 
 /// The camera presets: the eye's offset from the feet in the character's frame (forward, right, up in units of its
 /// height) and the height looked at.
-const CAMERAS: [(&str, [f32; 3], f32); 5] = [
+const CAMERAS: [(&str, [f32; 3], f32); 6] = [
     ("front", [1.9, 0.35, 0.65], 0.55),
     ("side", [0.2, 1.9, 0.6], 0.55),
     ("back", [-1.9, -0.35, 0.7], 0.55),
     ("close", [0.75, 0.2, 0.95], 0.88),
     ("high", [2.2, 0.8, 2.4], 0.4),
+    // Low over the ground in front of the feet, for the ground's relief.
+    ("ground", [1.5, 0.2, 0.3], 0.0),
 ];
 
 pub struct Args {
@@ -115,6 +117,8 @@ pub fn run(a: &Args) -> Result<()> {
     // Material Maps attach to textures as the scene and models decode: the pack opens first (the device has set
     // whether it can sample them), as Settings opens it in play.
     crate::material::set_enabled(eg.material_maps != 0);
+    let relief = crate::material::env_parallax();
+    crate::material::set_parallax(relief > 0.0);
     let index = dat::DatIndex::open(&cfg.ffxi_dir())?;
     let keys = dat::zone::Keys::from_ffximain(&std::fs::read(dat::ffximain(&cfg.ffxi_dir()))?)?;
     let zone = place.zone;
@@ -156,6 +160,7 @@ pub fn run(a: &Args) -> Result<()> {
     r.smooth_lights = eg.lighting != 0;
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;
+    r.parallax = relief * crate::material::HEIGHT_TEXELS;
     let want = render::scenefx::Want::of(&eg);
     let mut fx = want.any().then(|| render::scenefx::SceneFx::new(format));
     if let Some(fx) = fx.as_mut() {

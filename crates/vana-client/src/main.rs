@@ -536,7 +536,7 @@ enum Cmd {
         /// Vana'diel hours, comma separated (default: the place's: markets 9, 12, 16.5).
         #[arg(long, value_delimiter = ',')]
         hour: Vec<f32>,
-        /// Cameras, comma separated: front, side, back, close, high, or all.
+        /// Cameras, comma separated: front, side, back, close, high, ground, or all.
         #[arg(long, value_delimiter = ',', default_value = "all")]
         camera: Vec<String>,
         /// The feet in place of the place's (world x, y, z; settled onto the floor).
@@ -1379,6 +1379,8 @@ fn main() -> Result<()> {
     // FFXI_MATERIAL_MAPS: the offscreen tools load the material pack (material.rs); play follows Settings.
     if std::env::var_os("FFXI_MATERIAL_MAPS").is_some() {
         material::set_enabled(true);
+        // FFXI_PARALLAX=K: Parallax at K times the relief's depth (material::HEIGHT_TEXELS).
+        material::set_parallax(material::env_parallax() > 0.0);
     }
     // The process's language, as retail's global DAT_10457bd8 +8 that PlayOnline fills before the game starts: every
     // language file, menu library and per-language rule reads it from here on.
@@ -1881,6 +1883,7 @@ fn main() -> Result<()> {
                 r.smooth_lights = std::env::var_os("FFXI_SMOOTH_LIGHTS").is_some();
                 r.material_maps = crate::material::available();
                 r.material_strength = crate::material::env_strength();
+                r.parallax = crate::material::env_parallax() * crate::material::HEIGHT_TEXELS;
                 if let Some(v) = voyage_v {
                     r.voyage = v;
                 }

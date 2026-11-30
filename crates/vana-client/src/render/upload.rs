@@ -291,7 +291,7 @@ mod tests {
             levels,
             normal: vec![0x80; n],
             rough_metal: vec![0xff; n],
-            gpu: Default::default(),
+            ..crate::material::Material::empty()
         });
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut a = MatUp::new(&gpu, m.clone());

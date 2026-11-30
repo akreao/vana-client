@@ -73,7 +73,7 @@ pub struct PipeCache {
     /// The sun shadow's feet target format here (sunshadow::feet_format; None: no character shadows).
     feet: Option<wgpu::TextureFormat>,
     /// The material maps of a texture without any: a flat normal, roughness 1, metal 0.
-    flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
+    flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)>,
 }
 
 impl PipeCache {
@@ -640,6 +640,8 @@ pub struct ZoneRenderer {
     pub material_maps: bool,
     /// Their strength: the normal maps' tilt and the relief they put on the baked light (1 = as generated).
     pub material_strength: f32,
+    /// Parallax (ours): the relief's depth in height map texels (material::HEIGHT_TEXELS), 0 off.
+    pub parallax: f32,
     /// Windowed mode's light boost (light_boost; zero = off).
     pub light_boost: [f32; 4],
     /// The zone's scenery culled on the GPU (render/cull.rs) when the device draws indirectly, and its passes.
@@ -1105,6 +1107,10 @@ fn material_bind_group(
             (&f.0, &f.1)
         }
     };
+    let heights = match material.filter(|_| own.is_some()).and_then(|m| Some((m, m.heights.get()?.as_ref()?))) {
+        Some((m, h)) => m.heights_gpu.get_or_init(|| upload_heights(gpu, h)),
+        None => &flat_material(gpu).2,
+    };
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout,
@@ -1114,11 +1120,13 @@ fn material_bind_group(
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(normal) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(rm) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(heights) },
         ],
     })
 }
 
-fn flat_material(gpu: &Gpu) -> &(wgpu::TextureView, wgpu::TextureView) {
+/// The flat normal, roughness 1 and no metal, and a flat height (1 x 1: zone.wgsl parallax skips it).
+fn flat_material(gpu: &Gpu) -> &(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView) {
     gpu.pipes.flat_material.get_or_init(|| {
         let one = |rg: [u8; 2]| {
             let t = gpu.device.create_texture_with_data(
@@ -1138,8 +1146,29 @@ fn flat_material(gpu: &Gpu) -> &(wgpu::TextureView, wgpu::TextureView) {
             );
             t.create_view(&Default::default())
         };
-        (one([128, 128]), one([255, 0]))
+        (one([128, 128]), one([255, 0]), one([255, 255]))
     })
+}
+
+/// A height map (material.rs heights) as R8 with its mips.
+fn upload_heights(gpu: &Gpu, h: &crate::material::Height) -> wgpu::TextureView {
+    let t = gpu.device.create_texture_with_data(
+        &gpu.queue,
+        &wgpu::TextureDescriptor {
+            label: Some("material heights"),
+            size: wgpu::Extent3d { width: h.width, height: h.height, depth_or_array_layers: 1 },
+            mip_level_count: h.levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &h.data,
+    );
+    TEXTURE_BYTES.fetch_add(h.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    t.create_view(&Default::default())
 }
 
 /// The two BC5 chains as they are stored.
@@ -1616,6 +1645,8 @@ impl ZonePipes {
                 // Binding 0's view again, for '#' placements' CLAMP sample (zone.wgsl tex0): GLSL ties a texture to
                 // one sampler, so the second sampler needs its own binding.
                 material_entry(4),
+                // Parallax (material.rs heights).
+                material_entry(5),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3247,6 +3278,7 @@ impl ZoneRenderer {
             smooth_lights: false,
             material_maps: false,
             material_strength: 1.0,
+            parallax: 0.0,
             light_boost: [0.0; 4],
             scenery_bump: p.scenery_bump,
             scenery: p.scenery,
@@ -4696,7 +4728,7 @@ impl ZoneRenderer {
                 self.material_strength,
             ],
             boost: self.light_boost,
-            lod: [lod_bias(), 0.0, 0.0, 0.0],
+            lod: [lod_bias(), self.parallax, 0.0, 0.0],
         };
         let mut clear = self.fog_color;
         if let Some(l) = &self.lighting {
