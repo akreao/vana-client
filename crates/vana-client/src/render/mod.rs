@@ -53,6 +53,11 @@ use wgpu::util::DeviceExt;
 /// as on retail.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// D3DRS_ZBIAS 8 for blended (MMB bit 31) scenery (FUN_1017c9c0, value from FUN_101781d0), as Wine's d3d8 maps it:
+/// glPolygonOffset(-8, -8), a slope term plus units of the depth buffer's resolution, as the effects' ZBIAS. A
+/// constant alone loses to the floor under it at a slant, so the light pools that lie on a floor or wall fought it.
+pub const SCENERY_ZBIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -8, slope_scale: -8.0, clamp: 0.0 };
+
 pub struct Gpu {
     /// The instance the surface came from (held, never read).
     #[allow(dead_code)]
@@ -1888,8 +1893,7 @@ impl ZonePipes {
             cache: None,
         });
         // Scenery: front faces clockwise as D3D's; normal placements cull CCW (back), mirrored ones CW (front).
-        // Bit-31 models: SRCALPHA / INVSRCALPHA, depth tested (LESSEQUAL) but not written, ZBIAS 8 *(inf: as a constant
-        // depth bias of -8)*.
+        // Bit-31 models: SRCALPHA / INVSRCALPHA, depth tested (LESSEQUAL) but not written, ZBIAS 8 (SCENERY_ZBIAS).
         // `furn`: furniture's pass (FUN_101844c0) sets neither ZWRITEENABLE nor ZBIAS, so its blended meshes keep
         // the actor pass's depth writes and bias 0 (batch 7 item 23).
         let make_scenery_z = |fragment: &str, blend: bool, cull: Option<wgpu::Face>, wire: bool, furn: bool| {
@@ -1918,7 +1922,7 @@ impl ZonePipes {
                     }),
                     stencil: Default::default(),
                     bias: if blend && !furn {
-                        wgpu::DepthBiasState { constant: -8, slope_scale: 0.0, clamp: 0.0 }
+                        SCENERY_ZBIAS
                     } else {
                         Default::default()
                     },
