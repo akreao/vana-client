@@ -53,10 +53,11 @@ use wgpu::util::DeviceExt;
 /// as on retail.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// D3DRS_ZBIAS 8 for blended (MMB bit 31) scenery (FUN_1017c9c0, value from FUN_101781d0), as Wine's d3d8 maps it:
-/// glPolygonOffset(-8, -8), a slope term plus units of the depth buffer's resolution, as the effects' ZBIAS. A
-/// constant alone loses to the floor under it at a slant, so the light pools that lie on a floor or wall fought it.
-pub const SCENERY_ZBIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -8, slope_scale: -8.0, clamp: 0.0 };
+/// D3DRS_ZBIAS 8 for blended (MMB bit 31) scenery (FUN_1017c9c0, DAT_10631f18 = 8; 1 on ATI). The retail client
+/// runs on DXVK's d3d8, which turns ZBIAS z into D3D9 DEPTHBIAS -z / 65535 in depth: a constant, no slope term. On
+/// a D24 buffer that is 2048 steps of 2^-24, and Depth32Float steps by 2^-24 from depth 0.5 (0.2 from the eye), so
+/// the same constant gives the same pull. The light pools that lie on a floor or wall fought it at -8 steps.
+pub const SCENERY_ZBIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -2048, slope_scale: 0.0, clamp: 0.0 };
 
 pub struct Gpu {
     /// The instance the surface came from (held, never read).
