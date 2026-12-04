@@ -932,9 +932,12 @@ mod tests {
     #[test]
     fn release_signatures() {
         use ring::signature::{Ed25519KeyPair, KeyPair};
-        // release/publish.sh's text and openssl's signature by the release key check against the built-in half.
+        // release/publish.sh's text and openssl's signature by upstream's release key (lenonk/vana-client's
+        // release/signing-key.pub) check. This build has the fork's own key, so the vector names upstream's.
+        const UPSTREAM_KEY: &str = "5a005e0b9b54eb97e876bb79b1686dae869ae4af038ccdb7a478245d8b3ddac1";
         let sig = hex::decode("6db22e308db928bf583baf80d49e91a6573ce88302c67964811dd7f9e0bf2bfa8b00d47f8889e6789d505fe2530cbba9402206e45e29cbd91bf8ba7a3015da01").unwrap();
-        assert!(signed_by(SIGNING_KEY, &signed_text("v0.0.0-test", "vana-client-linux-x86_64", b"binary"), &sig));
+        assert!(signed_by(UPSTREAM_KEY, &signed_text("v0.0.0-test", "vana-client-linux-x86_64", b"binary"), &sig));
+        assert_eq!(SIGNING_KEY.trim().len(), 64, "release/signing-key.pub is 64 hex digits");
         let rng = ring::rand::SystemRandom::new();
         let pair = |rng| Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(rng).unwrap().as_ref()).unwrap();
         let (ours, theirs) = (pair(&rng), pair(&rng));
