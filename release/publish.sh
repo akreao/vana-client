@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Publishes a GitHub release vVERSION of lenonk/vana-client with the assets release/build-linux.sh made and those
+# Publishes a GitHub pre-release vVERSION of akreao/vana-client (a test release: the updater's releases/latest never
+# offers it) with the assets release/build-linux.sh made and those
 # release/fetch-ci-builds.sh downloaded (Windows always; Linux aarch64 and macOS when present) and the neural rendering engine
 # release/build-engine.sh made (when present), each with its .sig. VERSION must be the
 # crate's version (crates/vana-client/Cargo.toml), newer than the last release: clients offer the update when the tag
 # is newer and its signature checks against release/signing-key.pub, built in.
-# The private key: VANA_SIGNING_KEY, or ~/.config/vana-client-release/signing.pem (Ed25519; never in the repo).
+# The private key: VANA_SIGNING_KEY, or ~/.config/vana-client-release/signing-key.pem (Ed25519; never in the repo).
 #   release/publish.sh 0.1.1 [notes file]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -18,7 +19,7 @@ done
 # The neural rendering engine, downloaded by the client when Neural Rendering is turned on.
 engine=target/assets/vana-client-nr-engine-linux-x86_64.so
 if [ -f "$engine" ]; then assets+=("$engine"); else echo "note: no $engine (release/build-engine.sh); left out" >&2; fi
-key="${VANA_SIGNING_KEY:-$HOME/.config/vana-client-release/signing.pem}"
+key="${VANA_SIGNING_KEY:-$HOME/.config/vana-client-release/signing-key.pem}"
 [ -f "$key" ] || { echo "no signing key at $key" >&2; exit 1; }
 pub=$(tr -d '[:space:]' < release/signing-key.pub)
 [ "$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')" = "$pub" ] \
@@ -41,4 +42,4 @@ notes=(--generate-notes)
 [ -n "${2:-}" ] && notes=(--notes-file "$2")
 git tag "v$version"
 git push origin "v$version"
-gh release create "v$version" -R lenonk/vana-client --title "vana-client $version" "${notes[@]}" "${assets[@]}" "${sigs[@]}"
+gh release create "v$version" -R akreao/vana-client --prerelease --title "vana-client $version (test)" "${notes[@]}" "${assets[@]}" "${sigs[@]}"

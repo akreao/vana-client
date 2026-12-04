@@ -210,7 +210,7 @@ impl List {
 
 /// Where a list is read from.
 pub fn url(list: List) -> String {
-    format!("https://raw.githubusercontent.com/{}/master/catalogue/{}", super::updater::RELEASE_REPO, list.file())
+    format!("https://raw.githubusercontent.com/{}/{}/catalogue/{}", super::updater::RELEASE_REPO, super::updater::CATALOGUE_BRANCH, list.file())
 }
 
 fn check(e: &Entry, any_host: bool) -> Result<()> {
@@ -772,7 +772,7 @@ mod tests {
                     .iter()
                     .map(|rel| {
                         let p = dir.join(rel);
-                        let url = format!("https://raw.githubusercontent.com/{}/master/crates/vana-client/assets/mods/{id}/{rel}", super::super::updater::RELEASE_REPO);
+                        let url = format!("https://raw.githubusercontent.com/{}/{}/crates/vana-client/assets/mods/{id}/{rel}", super::super::updater::RELEASE_REPO, super::super::updater::CATALOGUE_BRANCH);
                         serde_json::json!({"path": rel, "url": url, "sha256": sha256(&p).unwrap(), "size": std::fs::metadata(&p).unwrap().len()})
                     })
                     .collect();

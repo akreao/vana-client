@@ -10,8 +10,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Where releases are published.
-pub const RELEASE_REPO: &str = "lenonk/vana-client";
+/// Where releases are published: this fork's test releases (release/publish.sh makes them, as pre-releases).
+pub const RELEASE_REPO: &str = "akreao/vana-client";
+
+/// The branch the mod catalogue and the standard mods' files are read from: the test release's own branch, whose
+/// catalogue lists the mods this build was made with.
+pub const CATALOGUE_BRANCH: &str = "release-1.3-test";
 
 /// The release asset for this platform. A build for a platform no release carries (macOS, Linux on ARM so far) finds
 /// none and is never offered another platform's binary.
