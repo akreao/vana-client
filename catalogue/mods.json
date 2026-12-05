@@ -942,8 +942,8 @@
       "files": [
         {
           "path": "init.lua",
-          "sha256": "3b46dad97bf70515aa416abebe800854f9cddbcc0c1fb8c254afd216f36ae12e",
-          "size": 8136,
+          "sha256": "2bc5c58198750d8bc851a185f270fc91ce5c284c0a348f279df15c17d4a5668b",
+          "size": 8576,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/exit-markers/init.lua"
         },
         {
