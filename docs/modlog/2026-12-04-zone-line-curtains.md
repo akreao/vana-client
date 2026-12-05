@@ -10,11 +10,13 @@
   inside a gate's wall is the wall's top above us (South Gustaberg's Bastok Markets gate: -5.14 against the road's
   0.77), so a floor above where we asked is dropped. Such a column asks again from the box's top (ground rising across
   the box). A box can be wider than the road through it, its ends in the walls (Windurst Woods to East Sarutabaruta:
-  10 yalms long, the road about 3, a wall slope 4 yalms above the road under one end): the curtain starts from the
-  column nearest the box's middle that found a floor and walks out both ways keeping each column within a slope of 1
-  plus half a yalm of the last one kept, up to the first that is not; every other column takes the nearest kept
-  column's floor, so the sheet's ends run into the walls instead of climbing them. A box with no floor under any
-  column (over the void) gets no curtain in that zone.
+  10 yalms long, the road about 3, a wall slope 4 yalms above the road under one end), and a post can stand on the
+  road: the road is the longest run of neighbouring columns each within a slope of 1 plus half a yalm of the next
+  (every column tried as the start; ties go to more floors found from the middle, then the start nearest the box's
+  middle; a column without a floor ends a run). Every other column takes the nearest kept column's floor, so the
+  sheet's ends run into the walls instead of climbing them. Limits: a step of more than 1.5 yalms between columns is
+  flattened to one side, and a flat ledge longer than the road would win over it; neither was seen at the gates
+  checked. A box with no floor under any column (over the void) gets no curtain in that zone.
 - A curtain once drawn stays drawn until 10 yalms past Marker Range, so one at the edge never pops on and off. Outline
   keeps 1.0.0's plain range (its output is unchanged).
 - New host call `draw.quad` (client/lua/draw.rs): four corners with a colour each, two triangles in the mods'
@@ -30,7 +32,7 @@
   character's idle motion behind it). GPU: the world-shape pass at most 0.12 ms a frame (RTX 3060, 1280 x 800, the sheet
   over 7 % of the view); frame totals within noise.
 - Tests: exit-markers/tests/curtain.lua (Outline draws only the outline; the curtain along the middle, clear at the
-  ends, the top and the ground line; a wall's top not taken for the floor; ground rising across the box followed; a box reaching into a wall stays on the road; rows
+  ends, the top and the ground line; a wall's top not taken for the floor; ground rising across the box followed; a box reaching into a wall, a post on the road, a road found only from the top and a gap before a wall all stay on the road; rows
   rising at every height; peak alpha at most half the colour's; the floor asked once, not again as we move; a curtain's
   range kept 10 yalms past once shown, Outline's not; asked again in a new zone; nothing drawn when off),
   lua::draw::tests::quad (corners, per-corner colours, the two triangles, the errors).
