@@ -3,3 +3,4 @@
 # Added by `vana-client known-build --write` (.github/workflows/known-builds.yml runs it every day).
 43FA0718 30261006_0
 74F0058F 30261102_0
+7B751551 30261204_0
